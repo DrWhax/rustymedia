@@ -1,0 +1,287 @@
+pub mod asf;
+pub mod mkv;
+pub mod mp4;
+
+use anyhow::{Context, Result, bail};
+use std::fs::File;
+use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::path::Path;
+use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContainerFormat {
+    Mp4,
+    Mkv,
+    WebM,
+    Asf,
+}
+
+impl std::fmt::Display for ContainerFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Mp4 => write!(f, "MP4"),
+            Self::Mkv => write!(f, "MKV"),
+            Self::WebM => write!(f, "WebM"),
+            Self::Asf => write!(f, "WMV/ASF"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackKind {
+    Video,
+    Audio,
+    Subtitle,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VideoCodec {
+    H264,
+    Hevc,
+    Vp8,
+    Vp9,
+    Av1,
+    Wmv2,
+    Wmv3,
+    Vc1,
+    Unknown(String),
+}
+
+impl std::fmt::Display for VideoCodec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::H264 => write!(f, "H.264 / AVC"),
+            Self::Hevc => write!(f, "H.265 / HEVC"),
+            Self::Vp8 => write!(f, "VP8"),
+            Self::Vp9 => write!(f, "VP9"),
+            Self::Av1 => write!(f, "AV1"),
+            Self::Wmv2 => write!(f, "WMV2 (WMV8)"),
+            Self::Wmv3 => write!(f, "WMV3 (WMV9)"),
+            Self::Vc1 => write!(f, "VC-1"),
+            Self::Unknown(s) => write!(f, "Unknown({s})"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AudioCodec {
+    Aac,
+    Ac3,
+    Eac3,
+    Opus,
+    Vorbis,
+    Mp3,
+    Mp2,
+    Mp1,
+    Flac,
+    Alac,
+    PcmSignedLe { bits: u16 },
+    PcmFloatLe { bits: u16 },
+    WmaV1,
+    WmaV2,
+    WmaPro,
+    Unknown(String),
+}
+
+impl std::fmt::Display for AudioCodec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Aac => write!(f, "AAC"),
+            Self::Ac3 => write!(f, "AC-3"),
+            Self::Eac3 => write!(f, "E-AC-3"),
+            Self::Opus => write!(f, "Opus"),
+            Self::Vorbis => write!(f, "Vorbis"),
+            Self::Mp3 => write!(f, "MP3"),
+            Self::Mp2 => write!(f, "MP2"),
+            Self::Mp1 => write!(f, "MP1"),
+            Self::Flac => write!(f, "FLAC"),
+            Self::Alac => write!(f, "ALAC"),
+            Self::PcmSignedLe { bits } => write!(f, "PCM s{bits}le"),
+            Self::PcmFloatLe { bits } => write!(f, "PCM f{bits}le"),
+            Self::WmaV1 => write!(f, "WMA v1"),
+            Self::WmaV2 => write!(f, "WMA v2"),
+            Self::WmaPro => write!(f, "WMA Pro"),
+            Self::Unknown(s) => write!(f, "Unknown({s})"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubtitleCodec {
+    SubRip,
+    Ass,
+    WebVtt,
+    MovText,
+}
+
+impl std::fmt::Display for SubtitleCodec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SubRip => write!(f, "SRT"),
+            Self::Ass => write!(f, "ASS/SSA"),
+            Self::WebVtt => write!(f, "WebVTT"),
+            Self::MovText => write!(f, "MOV Text"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct VideoTrackInfo {
+    pub id: u32,
+    pub codec: VideoCodec,
+    pub width: u32,
+    pub height: u32,
+    pub fps: Option<f64>,
+    pub extradata: Vec<u8>,
+    pub language: Option<String>,
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AudioTrackInfo {
+    pub id: u32,
+    pub codec: AudioCodec,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub bits_per_sample: u16,
+    pub block_align: u32,
+    pub bit_rate: u32,
+    pub extradata: Vec<u8>,
+    pub language: Option<String>,
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SubtitleTrackInfo {
+    pub id: u32,
+    pub codec: SubtitleCodec,
+    pub extradata: Vec<u8>,
+    pub language: Option<String>,
+    pub name: Option<String>,
+    pub default: bool,
+}
+
+impl SubtitleTrackInfo {
+    pub fn display_label(&self, idx: usize) -> String {
+        let mut parts = vec![format!("#{}", idx + 1)];
+        if let Some(ref lang) = self.language {
+            if !lang.is_empty() && lang != "und" {
+                parts.push(lang.to_uppercase());
+            }
+        }
+        if let Some(ref name) = self.name {
+            if !name.is_empty() {
+                parts.push(name.clone());
+            }
+        }
+        parts.push(self.codec.to_string());
+        parts.join(" - ")
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MediaInfo {
+    pub container: ContainerFormat,
+    pub duration: Option<Duration>,
+    pub title: Option<String>,
+    pub video_tracks: Vec<VideoTrackInfo>,
+    pub audio_tracks: Vec<AudioTrackInfo>,
+    pub subtitle_tracks: Vec<SubtitleTrackInfo>,
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct Packet {
+    pub track_id: u32,
+    pub kind: TrackKind,
+    pub pts_ns: i64,
+    pub dts_ns: i64,
+    pub duration_ns: u64,
+    pub is_keyframe: bool,
+    pub data: Vec<u8>,
+}
+
+pub trait Demuxer: Send {
+    fn info(&self) -> &MediaInfo;
+    fn next_packet(&mut self) -> Result<Option<Packet>>;
+    fn seek(&mut self, timestamp_ns: i64) -> Result<()>;
+
+    /// Extracts all embedded subtitle packets for the given track up front if cheap.
+    /// Returns `Ok(None)` if the container does not support instant extraction without scanning.
+    fn preload_subtitles(&mut self, _track_id: u32) -> Result<Option<Vec<Packet>>> {
+        Ok(None)
+    }
+}
+
+/// ASF Header Object GUID: 75B22630-668E-11CF-A6D9-00AA0062CE6C
+const ASF_MAGIC: [u8; 16] = [
+    0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11,
+    0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62, 0xCE, 0x6C,
+];
+
+/// EBML magic header for Matroska / WebM
+const EBML_MAGIC: [u8; 4] = [0x1A, 0x45, 0xDF, 0xA3];
+
+pub fn sniff_container(path: &Path) -> Result<ContainerFormat> {
+    let mut f = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+    let mut header = [0u8; 32];
+    let n = f.read(&mut header)?;
+    if n >= 16 && header[..16] == ASF_MAGIC {
+        return Ok(ContainerFormat::Asf);
+    }
+    if n >= 4 && header[..4] == EBML_MAGIC {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase());
+        if ext.as_deref() == Some("webm") {
+            return Ok(ContainerFormat::WebM);
+        }
+        return Ok(ContainerFormat::Mkv);
+    }
+    if n >= 8 && (&header[4..8] == b"ftyp" || &header[4..8] == b"moov" || &header[4..8] == b"mdat" || &header[4..8] == b"free" || &header[4..8] == b"wide") {
+        return Ok(ContainerFormat::Mp4);
+    }
+
+    // Fallback by extension
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("mp4" | "m4v" | "mov" | "m4a") => Ok(ContainerFormat::Mp4),
+        Some("mkv") => Ok(ContainerFormat::Mkv),
+        Some("webm") => Ok(ContainerFormat::WebM),
+        Some("wmv" | "asf" | "wma") => Ok(ContainerFormat::Asf),
+        _ => bail!("unrecognized container format for {}", path.display()),
+    }
+}
+
+pub fn open_demuxer(path: &Path) -> Result<Box<dyn Demuxer>> {
+    let kind = sniff_container(path)?;
+    match kind {
+        ContainerFormat::Mp4 => {
+            let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+            let demux = mp4::Mp4Demuxer::open(BufReader::new(file))?;
+            Ok(Box::new(demux))
+        }
+        ContainerFormat::Mkv | ContainerFormat::WebM => {
+            let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+            let demux = mkv::MkvDemuxer::open(BufReader::new(file))?;
+            Ok(Box::new(demux))
+        }
+        ContainerFormat::Asf => {
+            let demux = asf::AsfDemuxer::open(path)?;
+            Ok(Box::new(demux))
+        }
+    }
+}
+
+pub(crate) fn read_exact_at<R: Read + Seek>(r: &mut R, offset: u64, len: usize) -> Result<Vec<u8>> {
+    r.seek(SeekFrom::Start(offset))?;
+    let mut buf = vec![0u8; len];
+    r.read_exact(&mut buf)?;
+    Ok(buf)
+}
