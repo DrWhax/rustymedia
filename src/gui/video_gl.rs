@@ -1,8 +1,22 @@
 //! OpenGL (`glow`) GPU-accelerated YUV -> RGB renderer for NV12, P010 (10-bit), and I420 frames.
-//! Performs BT.709 color-space conversion directly in a fragment shader inside `egui::PaintCallback`.
+//!
+//! On Linux/Wayland with Mesa EGL, imports `i915-rs` Y-tiled NV12/P010 DMA-BUF surfaces directly
+//! as `GL_TEXTURE_2D` planes via `EGL_EXT_image_dma_buf_import_modifiers` + `GL_OES_EGL_image`,
+//! avoiding all CPU readback and `glTexSubImage2D` uploads. Falls back automatically to texture
+//! uploads for software decoders (WMV2/WMV3/VC-1/VP8-SW) or non-EGL platforms.
 
 use crate::video::{PixelFormat, VideoFrame};
 use eframe::glow::{self, HasContext};
+use std::sync::Arc;
+
+#[cfg(target_os = "linux")]
+use crate::video::DmabufSurface;
+#[cfg(target_os = "linux")]
+use std::collections::HashMap;
+#[cfg(target_os = "linux")]
+use std::ffi::{CStr, c_char, c_int, c_void};
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
 
 const VERT_SRC: &str = r#"#version 330 core
 out vec2 v_uv;
@@ -28,21 +42,32 @@ uniform sampler2D u_tex_v;
 uniform int u_format;
 // 0 = BT.601 (SD), 1 = BT.709 (HD+)
 uniform int u_bt709;
+// Visible sub-rectangle inside coded surface (for cropped Y-tiled DMA-BUF surfaces)
+uniform vec2 u_uv_offset;
+uniform vec2 u_uv_scale;
+uniform vec2 u_uv_min_y;
+uniform vec2 u_uv_max_y;
+uniform vec2 u_uv_min_c;
+uniform vec2 u_uv_max_c;
 
 void main() {
+    vec2 base_uv = u_uv_offset + v_uv * u_uv_scale;
+    vec2 uv_y = clamp(base_uv, u_uv_min_y, u_uv_max_y);
+    vec2 uv_c = clamp(base_uv, u_uv_min_c, u_uv_max_c);
+
     float y_raw;
     float u_raw;
     float v_raw;
 
     if (u_format == 0 || u_format == 1) {
-        y_raw = texture(u_tex_y, v_uv).r;
-        vec2 uv = texture(u_tex_u, v_uv).rg;
+        y_raw = texture(u_tex_y, uv_y).r;
+        vec2 uv = texture(u_tex_u, uv_c).rg;
         u_raw = uv.r;
         v_raw = uv.g;
     } else {
-        y_raw = texture(u_tex_y, v_uv).r;
-        u_raw = texture(u_tex_u, v_uv).r;
-        v_raw = texture(u_tex_v, v_uv).r;
+        y_raw = texture(u_tex_y, uv_y).r;
+        u_raw = texture(u_tex_u, uv_c).r;
+        v_raw = texture(u_tex_v, uv_c).r;
     }
 
     // Limited-range YCbCr -> RGB (BT.709 for HD+, BT.601 for SD)
@@ -67,22 +92,261 @@ void main() {
 }
 "#;
 
+// ============================================================================
+// Linux EGL DMA-BUF runtime bindings (zero external crates)
+// ============================================================================
+
+#[cfg(target_os = "linux")]
+mod egl_dmabuf {
+    use super::*;
+
+    const EGL_EXTENSIONS: c_int = 0x3055;
+    const EGL_NONE: c_int = 0x3038;
+    const EGL_HEIGHT: c_int = 0x3056;
+    const EGL_WIDTH: c_int = 0x3057;
+    const EGL_LINUX_DMA_BUF_EXT: u32 = 0x3270;
+    const EGL_LINUX_DRM_FOURCC_EXT: c_int = 0x3271;
+    const EGL_DMA_BUF_PLANE0_FD_EXT: c_int = 0x3272;
+    const EGL_DMA_BUF_PLANE0_OFFSET_EXT: c_int = 0x3273;
+    const EGL_DMA_BUF_PLANE0_PITCH_EXT: c_int = 0x3274;
+    const EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT: c_int = 0x3443;
+    const EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT: c_int = 0x3444;
+
+    const fn fourcc(a: u8, b: u8, c: u8, d: u8) -> u32 {
+        (a as u32) | ((b as u32) << 8) | ((c as u32) << 16) | ((d as u32) << 24)
+    }
+
+    pub const DRM_FORMAT_R8: u32 = fourcc(b'R', b'8', b' ', b' ');
+    pub const DRM_FORMAT_GR88: u32 = fourcc(b'G', b'R', b'8', b'8');
+    pub const DRM_FORMAT_R16: u32 = fourcc(b'R', b'1', b'6', b' ');
+    pub const DRM_FORMAT_GR1616: u32 = fourcc(b'G', b'R', b'3', b'2');
+
+    type EglGetCurrentDisplayFn = unsafe extern "C" fn() -> *mut c_void;
+    type EglQueryStringFn = unsafe extern "C" fn(*mut c_void, c_int) -> *const c_char;
+    type EglGetProcAddressFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+    type EglCreateImageKhrFn = unsafe extern "C" fn(
+        *mut c_void,
+        *mut c_void,
+        u32,
+        *mut c_void,
+        *const c_int,
+    ) -> *mut c_void;
+    type EglDestroyImageKhrFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> u32;
+    type GlEglImageTargetTexture2dOesFn = unsafe extern "C" fn(u32, *mut c_void);
+
+    pub struct EglDmabuf {
+        _lib: *mut c_void,
+        display: *mut c_void,
+        create_image: EglCreateImageKhrFn,
+        destroy_image: EglDestroyImageKhrFn,
+        image_target_tex2d: GlEglImageTargetTexture2dOesFn,
+    }
+
+    // Accessed strictly on the single eframe GL thread via Mutex.
+    unsafe impl Send for EglDmabuf {}
+
+    impl EglDmabuf {
+        pub fn probe() -> Option<Self> {
+            unsafe {
+                let lib = libc::dlopen(c"libEGL.so.1".as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
+                if lib.is_null() {
+                    return None;
+                }
+                let get_dpy_sym = libc::dlsym(lib, c"eglGetCurrentDisplay".as_ptr());
+                let query_str_sym = libc::dlsym(lib, c"eglQueryString".as_ptr());
+                let get_proc_sym = libc::dlsym(lib, c"eglGetProcAddress".as_ptr());
+                if get_dpy_sym.is_null() || query_str_sym.is_null() || get_proc_sym.is_null() {
+                    libc::dlclose(lib);
+                    return None;
+                }
+
+                let get_dpy: EglGetCurrentDisplayFn = std::mem::transmute(get_dpy_sym);
+                let query_str: EglQueryStringFn = std::mem::transmute(query_str_sym);
+                let get_proc: EglGetProcAddressFn = std::mem::transmute(get_proc_sym);
+
+                let display = get_dpy();
+                if display.is_null() {
+                    libc::dlclose(lib);
+                    return None;
+                }
+
+                let ext_ptr = query_str(display, EGL_EXTENSIONS);
+                if ext_ptr.is_null() {
+                    libc::dlclose(lib);
+                    return None;
+                }
+                let exts = CStr::from_ptr(ext_ptr).to_string_lossy();
+                if !exts.contains("EGL_EXT_image_dma_buf_import_modifiers") {
+                    log::info!("EGL lacks EGL_EXT_image_dma_buf_import_modifiers; using upload path");
+                    libc::dlclose(lib);
+                    return None;
+                }
+
+                let create_sym = get_proc(c"eglCreateImageKHR".as_ptr());
+                let destroy_sym = get_proc(c"eglDestroyImageKHR".as_ptr());
+                let target_sym = get_proc(c"glEGLImageTargetTexture2DOES".as_ptr());
+                if create_sym.is_null() || destroy_sym.is_null() || target_sym.is_null() {
+                    libc::dlclose(lib);
+                    return None;
+                }
+
+                log::info!("Zero-copy EGL DMA-BUF import enabled");
+                Some(Self {
+                    _lib: lib,
+                    display,
+                    create_image: std::mem::transmute(create_sym),
+                    destroy_image: std::mem::transmute(destroy_sym),
+                    image_target_tex2d: std::mem::transmute(target_sym),
+                })
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe fn create_plane_image(
+            &self,
+            fd: c_int,
+            width: u32,
+            height: u32,
+            drm_fourcc: u32,
+            offset: u32,
+            pitch: u32,
+            modifier: u64,
+        ) -> Option<*mut c_void> {
+            let mod_lo = (modifier & 0xFFFF_FFFF) as u32 as c_int;
+            let mod_hi = (modifier >> 32) as u32 as c_int;
+            let attribs: [c_int; 17] = [
+                EGL_WIDTH,
+                width as c_int,
+                EGL_HEIGHT,
+                height as c_int,
+                EGL_LINUX_DRM_FOURCC_EXT,
+                drm_fourcc as c_int,
+                EGL_DMA_BUF_PLANE0_FD_EXT,
+                fd,
+                EGL_DMA_BUF_PLANE0_OFFSET_EXT,
+                offset as c_int,
+                EGL_DMA_BUF_PLANE0_PITCH_EXT,
+                pitch as c_int,
+                EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT,
+                mod_lo,
+                EGL_DMA_BUF_PLANE0_MODIFIER_HI_EXT,
+                mod_hi,
+                EGL_NONE,
+            ];
+            let img = unsafe {
+                (self.create_image)(
+                    self.display,
+                    std::ptr::null_mut(),
+                    EGL_LINUX_DMA_BUF_EXT,
+                    std::ptr::null_mut(),
+                    attribs.as_ptr(),
+                )
+            };
+            if img.is_null() { None } else { Some(img) }
+        }
+
+        pub unsafe fn bind_image_to_tex2d(&self, gl: &glow::Context, tex: glow::Texture, img: *mut c_void) {
+            unsafe {
+                gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                (self.image_target_tex2d)(glow::TEXTURE_2D, img);
+                gl.bind_texture(glow::TEXTURE_2D, None);
+            }
+        }
+
+        pub unsafe fn destroy_image(&self, img: *mut c_void) {
+            if !img.is_null() {
+                unsafe {
+                    (self.destroy_image)(self.display, img);
+                }
+            }
+        }
+    }
+
+    impl Drop for EglDmabuf {
+        fn drop(&mut self) {
+            if !self._lib.is_null() {
+                unsafe {
+                    libc::dlclose(self._lib);
+                }
+            }
+        }
+    }
+
+    pub struct CachedDmabuf {
+        pub img_y: *mut c_void,
+        pub img_u: *mut c_void,
+        pub tex_y: glow::Texture,
+        pub tex_u: glow::Texture,
+        pub coded_w: u32,
+        pub coded_h: u32,
+        pub pitch: u32,
+        pub chroma_offset: u32,
+        pub fmt: PixelFormat,
+        pub last_gen: u64,
+    }
+
+    unsafe impl Send for CachedDmabuf {}
+
+    pub struct OneshotDmabuf {
+        pub img_y: *mut c_void,
+        pub img_u: *mut c_void,
+        pub tex_y: glow::Texture,
+        pub tex_u: glow::Texture,
+    }
+
+    unsafe impl Send for OneshotDmabuf {}
+}
+
 pub struct VideoGlRenderer {
     program: glow::Program,
     vao: glow::VertexArray,
+    // CPU upload textures
     tex_y: glow::Texture,
     tex_u: glow::Texture,
     tex_v: glow::Texture,
+    // Currently active textures to sample in paint()
+    active_tex_y: glow::Texture,
+    active_tex_u: glow::Texture,
+    active_tex_v: glow::Texture,
+
     u_tex_y: Option<glow::UniformLocation>,
     u_tex_u: Option<glow::UniformLocation>,
     u_tex_v: Option<glow::UniformLocation>,
     u_format: Option<glow::UniformLocation>,
     u_bt709: Option<glow::UniformLocation>,
+    u_uv_offset: Option<glow::UniformLocation>,
+    u_uv_scale: Option<glow::UniformLocation>,
+    u_uv_min_y: Option<glow::UniformLocation>,
+    u_uv_max_y: Option<glow::UniformLocation>,
+    u_uv_min_c: Option<glow::UniformLocation>,
+    u_uv_max_c: Option<glow::UniformLocation>,
+
+    uv_offset: [f32; 2],
+    uv_scale: [f32; 2],
+    uv_min_y: [f32; 2],
+    uv_max_y: [f32; 2],
+    uv_min_c: [f32; 2],
+    uv_max_c: [f32; 2],
+
     last_generation: u64,
     alloc_w: u32,
     alloc_h: u32,
     alloc_fmt: Option<PixelFormat>,
+    frame_h: u32,
     has_frame: bool,
+
+    #[cfg(target_os = "linux")]
+    egl: Option<egl_dmabuf::EglDmabuf>,
+    #[cfg(target_os = "linux")]
+    dmabuf_cache: HashMap<u64, egl_dmabuf::CachedDmabuf>,
+    #[cfg(target_os = "linux")]
+    oneshot: Option<egl_dmabuf::OneshotDmabuf>,
+    #[cfg(target_os = "linux")]
+    dmabuf_failed_once: bool,
+    /// Keeps current + previous zero-copy VideoFrame alive for 1 extra frame so RCS0 finishes
+    /// sampling a pooled BO before VCS0 can reuse it.
+    held_frames: [Option<Arc<VideoFrame>>; 2],
+    held_slot: usize,
 }
 
 impl VideoGlRenderer {
@@ -116,6 +380,26 @@ impl VideoGlRenderer {
             let u_tex_v = gl.get_uniform_location(program, "u_tex_v");
             let u_format = gl.get_uniform_location(program, "u_format");
             let u_bt709 = gl.get_uniform_location(program, "u_bt709");
+            let u_uv_offset = gl.get_uniform_location(program, "u_uv_offset");
+            let u_uv_scale = gl.get_uniform_location(program, "u_uv_scale");
+            let u_uv_min_y = gl.get_uniform_location(program, "u_uv_min_y");
+            let u_uv_max_y = gl.get_uniform_location(program, "u_uv_max_y");
+            let u_uv_min_c = gl.get_uniform_location(program, "u_uv_min_c");
+            let u_uv_max_c = gl.get_uniform_location(program, "u_uv_max_c");
+
+            #[cfg(target_os = "linux")]
+            let egl = egl_dmabuf::EglDmabuf::probe();
+            #[cfg(target_os = "linux")]
+            let oneshot = if egl.is_some() {
+                Some(egl_dmabuf::OneshotDmabuf {
+                    img_y: std::ptr::null_mut(),
+                    img_u: std::ptr::null_mut(),
+                    tex_y: create_plane_texture(gl)?,
+                    tex_u: create_plane_texture(gl)?,
+                })
+            } else {
+                None
+            };
 
             Ok(Self {
                 program,
@@ -123,24 +407,281 @@ impl VideoGlRenderer {
                 tex_y,
                 tex_u,
                 tex_v,
+                active_tex_y: tex_y,
+                active_tex_u: tex_u,
+                active_tex_v: tex_v,
                 u_tex_y,
                 u_tex_u,
                 u_tex_v,
                 u_format,
                 u_bt709,
+                u_uv_offset,
+                u_uv_scale,
+                u_uv_min_y,
+                u_uv_max_y,
+                u_uv_min_c,
+                u_uv_max_c,
+                uv_offset: [0.0, 0.0],
+                uv_scale: [1.0, 1.0],
+                uv_min_y: [0.0, 0.0],
+                uv_max_y: [1.0, 1.0],
+                uv_min_c: [0.0, 0.0],
+                uv_max_c: [1.0, 1.0],
                 last_generation: 0,
                 alloc_w: 0,
                 alloc_h: 0,
                 alloc_fmt: None,
+                frame_h: 0,
                 has_frame: false,
+                #[cfg(target_os = "linux")]
+                egl,
+                #[cfg(target_os = "linux")]
+                dmabuf_cache: HashMap::new(),
+                #[cfg(target_os = "linux")]
+                oneshot,
+                #[cfg(target_os = "linux")]
+                dmabuf_failed_once: false,
+                held_frames: [None, None],
+                held_slot: 0,
             })
         }
     }
 
-    pub fn upload_if_needed(&mut self, gl: &glow::Context, frame: &VideoFrame, generation: u64) {
+    /// True if zero-copy EGL DMA-BUF texture import is supported by the active GL context.
+    pub fn supports_dmabuf(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.egl.is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    fn set_uv_crop(&mut self, coded_w: u32, coded_h: u32, crop_x: u32, crop_y: u32, vis_w: u32, vis_h: u32) {
+        let cw = coded_w.max(1) as f32;
+        let ch = coded_h.max(1) as f32;
+        let cx = crop_x as f32;
+        let cy = crop_y as f32;
+        let vw = vis_w.max(1) as f32;
+        let vh = vis_h.max(1) as f32;
+
+        self.uv_offset = [cx / cw, cy / ch];
+        self.uv_scale = [vw / cw, vh / ch];
+        self.uv_min_y = [(cx + 0.5) / cw, (cy + 0.5) / ch];
+        self.uv_max_y = [(cx + vw - 0.5) / cw, (cy + vh - 0.5) / ch];
+        self.uv_min_c = [(cx + 1.0) / cw, (cy + 1.0) / ch];
+        self.uv_max_c = [(cx + vw - 1.0) / cw, (cy + vh - 1.0) / ch];
+    }
+
+    #[cfg(target_os = "linux")]
+    fn import_dmabuf(
+        &mut self,
+        gl: &glow::Context,
+        frame: &Arc<VideoFrame>,
+        dmabuf: &DmabufSurface,
+        generation: u64,
+    ) -> bool {
+        let Some(ref egl) = self.egl else {
+            return false;
+        };
+        let (fourcc_y, fourcc_u) = match frame.format {
+            PixelFormat::Nv12 => (egl_dmabuf::DRM_FORMAT_R8, egl_dmabuf::DRM_FORMAT_GR88),
+            PixelFormat::P010 => (egl_dmabuf::DRM_FORMAT_R16, egl_dmabuf::DRM_FORMAT_GR1616),
+            PixelFormat::I420 => return false,
+        };
+        let fd = dmabuf.fd.as_raw_fd();
+        let cw = dmabuf.coded_width;
+        let ch = dmabuf.coded_height;
+        let uv_w = cw / 2;
+        let uv_h = ch / 2;
+        if cw == 0 || ch == 0 || uv_w == 0 || uv_h == 0 {
+            return false;
+        }
+
+        if dmabuf.surface_id != 0 {
+            // Fast path: pooled surface with cached EGLImage + GL_TEXTURE_2D pair
+            let cache_hit = self.dmabuf_cache.get(&dmabuf.surface_id).is_some_and(|e| {
+                e.coded_w == cw
+                    && e.coded_h == ch
+                    && e.pitch == dmabuf.pitch
+                    && e.chroma_offset == dmabuf.chroma_offset
+                    && e.fmt == frame.format
+            });
+            if !cache_hit {
+                if let Some(old) = self.dmabuf_cache.remove(&dmabuf.surface_id) {
+                    unsafe {
+                        egl.destroy_image(old.img_y);
+                        egl.destroy_image(old.img_u);
+                        gl.delete_texture(old.tex_y);
+                        gl.delete_texture(old.tex_u);
+                    }
+                }
+                // Evict oldest entry if cache grows beyond 32 surfaces (e.g. after switching files)
+                if self.dmabuf_cache.len() >= 32 {
+                    if let Some((&oldest_id, _)) =
+                        self.dmabuf_cache.iter().min_by_key(|(_, e)| e.last_gen)
+                    {
+                        if let Some(old) = self.dmabuf_cache.remove(&oldest_id) {
+                            unsafe {
+                                egl.destroy_image(old.img_y);
+                                egl.destroy_image(old.img_u);
+                                gl.delete_texture(old.tex_y);
+                                gl.delete_texture(old.tex_u);
+                            }
+                        }
+                    }
+                }
+
+                let (img_y, img_u) = unsafe {
+                    let y = egl.create_plane_image(
+                        fd,
+                        cw,
+                        ch,
+                        fourcc_y,
+                        0,
+                        dmabuf.pitch,
+                        dmabuf.modifier,
+                    );
+                    let u = egl.create_plane_image(
+                        fd,
+                        uv_w,
+                        uv_h,
+                        fourcc_u,
+                        dmabuf.chroma_offset,
+                        dmabuf.pitch,
+                        dmabuf.modifier,
+                    );
+                    (y, u)
+                };
+                let (Some(img_y), Some(img_u)) = (img_y, img_u) else {
+                    unsafe {
+                        if let Some(y) = img_y {
+                            egl.destroy_image(y);
+                        }
+                        if let Some(u) = img_u {
+                            egl.destroy_image(u);
+                        }
+                    }
+                    if !self.dmabuf_failed_once {
+                        log::warn!("eglCreateImageKHR failed for pooled DMA-BUF surface");
+                        self.dmabuf_failed_once = true;
+                    }
+                    return false;
+                };
+                let (Ok(tex_y), Ok(tex_u)) = (unsafe { create_plane_texture(gl) }, unsafe {
+                    create_plane_texture(gl)
+                }) else {
+                    unsafe {
+                        egl.destroy_image(img_y);
+                        egl.destroy_image(img_u);
+                    }
+                    return false;
+                };
+                unsafe {
+                    egl.bind_image_to_tex2d(gl, tex_y, img_y);
+                    egl.bind_image_to_tex2d(gl, tex_u, img_u);
+                }
+                self.dmabuf_cache.insert(
+                    dmabuf.surface_id,
+                    egl_dmabuf::CachedDmabuf {
+                        img_y,
+                        img_u,
+                        tex_y,
+                        tex_u,
+                        coded_w: cw,
+                        coded_h: ch,
+                        pitch: dmabuf.pitch,
+                        chroma_offset: dmabuf.chroma_offset,
+                        fmt: frame.format,
+                        last_gen: generation,
+                    },
+                );
+            }
+            let entry = self.dmabuf_cache.get_mut(&dmabuf.surface_id).unwrap();
+            entry.last_gen = generation;
+            self.active_tex_y = entry.tex_y;
+            self.active_tex_u = entry.tex_u;
+            self.active_tex_v = self.tex_v;
+        } else {
+            // One-shot DMA-BUF (e.g. HEVC): import into dedicated textures and release previous EGLImage
+            let Some(ref mut os) = self.oneshot else {
+                return false;
+            };
+            let (img_y, img_u) = unsafe {
+                let y = egl.create_plane_image(
+                    fd,
+                    cw,
+                    ch,
+                    fourcc_y,
+                    0,
+                    dmabuf.pitch,
+                    dmabuf.modifier,
+                );
+                let u = egl.create_plane_image(
+                    fd,
+                    uv_w,
+                    uv_h,
+                    fourcc_u,
+                    dmabuf.chroma_offset,
+                    dmabuf.pitch,
+                    dmabuf.modifier,
+                );
+                (y, u)
+            };
+            let (Some(img_y), Some(img_u)) = (img_y, img_u) else {
+                unsafe {
+                    if let Some(y) = img_y {
+                        egl.destroy_image(y);
+                    }
+                    if let Some(u) = img_u {
+                        egl.destroy_image(u);
+                    }
+                }
+                if !self.dmabuf_failed_once {
+                    log::warn!("eglCreateImageKHR failed for one-shot DMA-BUF surface");
+                    self.dmabuf_failed_once = true;
+                }
+                return false;
+            };
+            unsafe {
+                egl.bind_image_to_tex2d(gl, os.tex_y, img_y);
+                egl.bind_image_to_tex2d(gl, os.tex_u, img_u);
+                egl.destroy_image(os.img_y);
+                egl.destroy_image(os.img_u);
+            }
+            os.img_y = img_y;
+            os.img_u = img_u;
+            self.active_tex_y = os.tex_y;
+            self.active_tex_u = os.tex_u;
+            self.active_tex_v = self.tex_v;
+        }
+
+        // Hold this frame + previous frame so VCS0 never overwrites a pooled BO while RCS0 draws
+        self.held_frames[self.held_slot] = Some(Arc::clone(frame));
+        self.held_slot ^= 1;
+
+        self.set_uv_crop(cw, ch, dmabuf.crop_x, dmabuf.crop_y, frame.width, frame.height);
+        self.alloc_fmt = Some(frame.format);
+        self.frame_h = frame.height;
+        self.last_generation = generation;
+        self.has_frame = true;
+        true
+    }
+
+    pub fn upload_if_needed(&mut self, gl: &glow::Context, frame: &Arc<VideoFrame>, generation: u64) {
         if self.has_frame && self.last_generation == generation {
             return;
         }
+
+        #[cfg(target_os = "linux")]
+        if let Some(ref dmabuf) = frame.dmabuf {
+            if self.import_dmabuf(gl, frame, dmabuf, generation) {
+                return;
+            }
+        }
+
         let w = frame.width as i32;
         let h = frame.height as i32;
         if w <= 0 || h <= 0 {
@@ -268,8 +809,13 @@ impl VideoGlRenderer {
             gl.bind_texture(glow::TEXTURE_2D, None);
         }
 
+        self.active_tex_y = self.tex_y;
+        self.active_tex_u = self.tex_u;
+        self.active_tex_v = self.tex_v;
+        self.set_uv_crop(frame.width, frame.height, 0, 0, frame.width, frame.height);
         self.alloc_w = frame.width;
         self.alloc_h = frame.height;
+        self.frame_h = frame.height;
         self.alloc_fmt = Some(frame.format);
         self.last_generation = generation;
         self.has_frame = true;
@@ -289,19 +835,25 @@ impl VideoGlRenderer {
         unsafe {
             gl.use_program(Some(self.program));
             gl.uniform_1_i32(self.u_format.as_ref(), fmt_id);
-            let bt709 = if self.alloc_h >= 720 { 1 } else { 0 };
+            let bt709 = if self.frame_h >= 720 { 1 } else { 0 };
             gl.uniform_1_i32(self.u_bt709.as_ref(), bt709);
+            gl.uniform_2_f32(self.u_uv_offset.as_ref(), self.uv_offset[0], self.uv_offset[1]);
+            gl.uniform_2_f32(self.u_uv_scale.as_ref(), self.uv_scale[0], self.uv_scale[1]);
+            gl.uniform_2_f32(self.u_uv_min_y.as_ref(), self.uv_min_y[0], self.uv_min_y[1]);
+            gl.uniform_2_f32(self.u_uv_max_y.as_ref(), self.uv_max_y[0], self.uv_max_y[1]);
+            gl.uniform_2_f32(self.u_uv_min_c.as_ref(), self.uv_min_c[0], self.uv_min_c[1]);
+            gl.uniform_2_f32(self.u_uv_max_c.as_ref(), self.uv_max_c[0], self.uv_max_c[1]);
 
             gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D, Some(self.tex_y));
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.active_tex_y));
             gl.uniform_1_i32(self.u_tex_y.as_ref(), 0);
 
             gl.active_texture(glow::TEXTURE1);
-            gl.bind_texture(glow::TEXTURE_2D, Some(self.tex_u));
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.active_tex_u));
             gl.uniform_1_i32(self.u_tex_u.as_ref(), 1);
 
             gl.active_texture(glow::TEXTURE2);
-            gl.bind_texture(glow::TEXTURE_2D, Some(self.tex_v));
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.active_tex_v));
             gl.uniform_1_i32(self.u_tex_v.as_ref(), 2);
 
             gl.bind_vertex_array(Some(self.vao));
@@ -318,7 +870,27 @@ impl VideoGlRenderer {
         }
     }
 
-    pub fn destroy(&self, gl: &glow::Context) {
+    pub fn destroy(&mut self, gl: &glow::Context) {
+        self.held_frames = [None, None];
+        #[cfg(target_os = "linux")]
+        if let Some(ref egl) = self.egl {
+            for (_, entry) in self.dmabuf_cache.drain() {
+                unsafe {
+                    egl.destroy_image(entry.img_y);
+                    egl.destroy_image(entry.img_u);
+                    gl.delete_texture(entry.tex_y);
+                    gl.delete_texture(entry.tex_u);
+                }
+            }
+            if let Some(os) = self.oneshot.take() {
+                unsafe {
+                    egl.destroy_image(os.img_y);
+                    egl.destroy_image(os.img_u);
+                    gl.delete_texture(os.tex_y);
+                    gl.delete_texture(os.tex_u);
+                }
+            }
+        }
         unsafe {
             gl.delete_texture(self.tex_y);
             gl.delete_texture(self.tex_u);

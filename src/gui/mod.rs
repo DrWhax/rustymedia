@@ -165,7 +165,20 @@ impl RustyMediaApp {
         let prev_muted = self.player.as_ref().map(|p| p.is_muted()).unwrap_or(false);
         let prev_speed = self.player.as_ref().map(|p| p.speed()).unwrap_or(1.0);
 
-        match Player::open(&item.path, sub, self.decode_pref, self.render_node.clone()) {
+        let zero_copy = self
+            .gl_renderer
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|r| r.supports_dmabuf()))
+            .unwrap_or(false);
+
+        match Player::open(
+            &item.path,
+            sub,
+            self.decode_pref,
+            self.render_node.clone(),
+            zero_copy,
+        ) {
             Ok(mut p) => {
                 p.set_volume(prev_vol);
                 if prev_muted {
@@ -597,7 +610,7 @@ impl eframe::App for RustyMediaApp {
         self.player = None;
         if let Some(gl) = gl {
             if let Ok(mut guard) = self.gl_renderer.lock() {
-                if let Some(r) = guard.take() {
+                if let Some(mut r) = guard.take() {
                     r.destroy(gl);
                 }
             }
@@ -643,18 +656,37 @@ impl eframe::App for RustyMediaApp {
             }
         }
 
-        if is_playing {
-            ctx.request_repaint();
-        } else if self.player.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(50));
-        }
-
         let hud_visible = self.player.is_none()
             || !is_playing
             || self.scrubbing
             || self.show_queue
             || self.popover != ActivePopover::None
             || self.last_interaction.elapsed() < Duration::from_millis(2400);
+
+        // Frame-driven repaint pacing: wake right before the next video frame PTS is due
+        // rather than burning CPU/GPU repainting egui at 60-144Hz on 24fps content.
+        if let Some(ref p) = self.player {
+            let mut delay = p.next_repaint_delay();
+            if self.scrubbing {
+                delay = delay.min(Duration::from_millis(16));
+            }
+            if is_playing && hud_visible && self.popover == ActivePopover::None && !self.show_queue {
+                let elapsed = self.last_interaction.elapsed();
+                if elapsed < Duration::from_millis(2400) {
+                    let until_hide = Duration::from_millis(2400) - elapsed;
+                    delay = delay.min(until_hide.max(Duration::from_millis(16)));
+                }
+            }
+            if let Some((_, when)) = self.status_toast {
+                let rem = Duration::from_millis(1300).saturating_sub(when.elapsed());
+                delay = delay.min(rem.max(Duration::from_millis(16)));
+            }
+            if delay.is_zero() {
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(delay);
+            }
+        }
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(Color32::BLACK))

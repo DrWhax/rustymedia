@@ -92,6 +92,7 @@ impl Player {
         extra_subtitle: Option<&Path>,
         pref: DecodePreference,
         render_node: Option<String>,
+        zero_copy: bool,
     ) -> Result<Self> {
         let mut demux = open_demuxer(path)
             .with_context(|| format!("failed opening media {}", path.display()))?;
@@ -182,6 +183,7 @@ impl Player {
                     active_audio_track,
                     pref,
                     render_node,
+                    zero_copy,
                     w_audio,
                     w_shared,
                     cmd_rx,
@@ -367,7 +369,7 @@ impl Player {
         if let Ok(mut st) = self.shared.lock() {
             while let Some(f) = st.video_queue.pop_front() {
                 if let Ok(owned) = Arc::try_unwrap(f) {
-                    if st.recycle_pool.len() < 8 {
+                    if !owned.data.is_empty() && st.recycle_pool.len() < 8 {
                         st.recycle_pool.push(owned);
                     }
                 }
@@ -413,6 +415,40 @@ impl Player {
     /// Consumes a one-shot natural end-of-stream completion event for playlist auto-advance.
     pub fn take_eof_event(&mut self) -> bool {
         std::mem::take(&mut self.eof_event)
+    }
+
+    /// Computes how long the GUI should sleep before the next video frame is due.
+    /// Returns `Duration::ZERO` when a frame is ready now, or a bounded wait so 24/30fps
+    /// videos do not burn CPU/GPU repainting `egui` on every display vsync.
+    pub fn next_repaint_delay(&self) -> Duration {
+        if self.paused {
+            if self.preroll_buffering {
+                return Duration::from_millis(12);
+            }
+            return Duration::from_millis(120);
+        }
+        if self.preroll_buffering {
+            return Duration::from_millis(4);
+        }
+        let clock_ns = self.position_ns();
+        let next_pts = self
+            .shared
+            .lock()
+            .ok()
+            .and_then(|st| st.video_queue.front().map(|f| f.pts_ns));
+        match next_pts {
+            Some(pts) => {
+                // Wake 2ms ahead of presentation target so frame lands cleanly on vsync
+                let delta_ns = pts - clock_ns - 2_000_000;
+                if delta_ns <= 0 {
+                    Duration::ZERO
+                } else {
+                    let scaled = (delta_ns as f64 / self.speed.max(0.25) as f64) as u64;
+                    Duration::from_nanos(scaled.clamp(1_000_000, 40_000_000))
+                }
+            }
+            None => Duration::from_millis(8),
+        }
     }
 
     pub fn last_error(&self) -> Option<String> {
@@ -511,7 +547,7 @@ impl Player {
                 self.preroll_buffering = false;
                 if let Some(old) = self.current_frame.replace(frame) {
                     if let Ok(owned) = Arc::try_unwrap(old) {
-                        if st.recycle_pool.len() < 8 {
+                        if !owned.data.is_empty() && st.recycle_pool.len() < 8 {
                             st.recycle_pool.push(owned);
                         }
                     }
@@ -557,7 +593,7 @@ impl Player {
                     if let Some(frame) = st.video_queue.pop_front() {
                         if let Some(old) = self.current_frame.replace(frame) {
                             if let Ok(owned) = Arc::try_unwrap(old) {
-                                if st.recycle_pool.len() < 8 {
+                                if !owned.data.is_empty() && st.recycle_pool.len() < 8 {
                                     st.recycle_pool.push(owned);
                                 }
                             }
@@ -582,7 +618,7 @@ impl Player {
                 if let Some(dropped) = candidate.take() {
                     self.dropped_frames += 1;
                     if let Ok(owned) = Arc::try_unwrap(dropped) {
-                        if st.recycle_pool.len() < 8 {
+                        if !owned.data.is_empty() && st.recycle_pool.len() < 8 {
                             st.recycle_pool.push(owned);
                         }
                     }
@@ -597,7 +633,7 @@ impl Player {
             self.av_drift_ms = (frame.pts_ns - clock_ns) as f64 / 1e6;
             if let Some(old) = self.current_frame.replace(frame) {
                 if let Ok(owned) = Arc::try_unwrap(old) {
-                    if st.recycle_pool.len() < 8 {
+                    if !owned.data.is_empty() && st.recycle_pool.len() < 8 {
                         st.recycle_pool.push(owned);
                     }
                 }
@@ -641,6 +677,7 @@ fn decode_worker(
     initial_audio_idx: Option<usize>,
     pref: DecodePreference,
     render_node: Option<String>,
+    zero_copy: bool,
     audio_out: Arc<AudioOutput>,
     shared: Arc<Mutex<SharedState>>,
     cmd_rx: Receiver<WorkerCmd>,
@@ -650,7 +687,7 @@ fn decode_worker(
     let video_track_id = primary_video.as_ref().map(|v| v.id);
 
     let mut video_dec = match primary_video.as_ref() {
-        Some(vt) => match create_video_decoder(vt, pref, render_node.as_deref()) {
+        Some(vt) => match create_video_decoder(vt, pref, render_node.as_deref(), zero_copy) {
             Ok(dec) => {
                 if let Ok(mut st) = shared.lock() {
                     st.backend_name = dec.backend_name().to_string();

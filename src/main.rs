@@ -177,10 +177,11 @@ fn run_benchmark(
         demux.seek((s.max(0.0) * 1e9) as i64)?;
     }
 
+    let zero_copy = dump_ppm.is_none();
     let mut vdec = info
         .video_tracks
         .first()
-        .map(|vt| video::create_video_decoder(vt, pref, render_node))
+        .map(|vt| video::create_video_decoder(vt, pref, render_node, zero_copy))
         .transpose()?;
     let vid_id = info.video_tracks.first().map(|v| v.id);
 

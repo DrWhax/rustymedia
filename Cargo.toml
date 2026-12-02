@@ -27,6 +27,7 @@ wmv-decoder = { version = "0.2", default-features = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 i915-rs = { path = "../safeGPU/repo", default-features = false, optional = true }
+libc = "0.2"
 
 [profile.release]
 opt-level = 3

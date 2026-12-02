@@ -1,6 +1,7 @@
 //! Intel Gen12 `i915-rs` pure-Rust hardware video decoders (H.264, HEVC/H.265, VP9, AV1, VP8).
 
 use super::bitstream::{AvccToAnnexB, HvccToAnnexB};
+use super::hw_zc::{Av1ZcDecoder, H264ZcDecoder, HevcZcDecoder, Vp9ZcDecoder};
 use super::vp8_hw::Vp8HwDecoder;
 use super::{VideoDecoder, VideoFrame};
 use crate::demux::{Packet, VideoCodec, VideoTrackInfo};
@@ -22,17 +23,42 @@ fn default_render_node(override_node: Option<&str>) -> String {
 pub fn create_hw_decoder(
     track: &VideoTrackInfo,
     render_node: Option<&str>,
+    zero_copy: bool,
 ) -> Result<Box<dyn VideoDecoder>> {
     let node = default_render_node(render_node);
     match track.codec {
-        VideoCodec::H264 => Ok(Box::new(H264HwDecoder::new(node, &track.extradata)?)),
-        VideoCodec::Hevc => Ok(Box::new(HevcHwDecoder::new(node, &track.extradata)?)),
-        VideoCodec::Vp9 => Ok(Box::new(Vp9HwDecoder::new(node)?)),
-        VideoCodec::Av1 => Ok(Box::new(Av1HwDecoder::new(node)?)),
+        VideoCodec::H264 => {
+            if zero_copy {
+                Ok(Box::new(H264ZcDecoder::new(node, &track.extradata)?))
+            } else {
+                Ok(Box::new(H264HwDecoder::new(node, &track.extradata)?))
+            }
+        }
+        VideoCodec::Hevc => {
+            if zero_copy {
+                Ok(Box::new(HevcZcDecoder::new(node, &track.extradata)?))
+            } else {
+                Ok(Box::new(HevcHwDecoder::new(node, &track.extradata)?))
+            }
+        }
+        VideoCodec::Vp9 => {
+            if zero_copy {
+                Ok(Box::new(Vp9ZcDecoder::new(node)?))
+            } else {
+                Ok(Box::new(Vp9HwDecoder::new(node)?))
+            }
+        }
+        VideoCodec::Av1 => {
+            if zero_copy {
+                Ok(Box::new(Av1ZcDecoder::new(node)?))
+            } else {
+                Ok(Box::new(Av1HwDecoder::new(node)?))
+            }
+        }
         VideoCodec::Vp8 => {
             let dev = Device::open(&node)
                 .map_err(|e| anyhow!("open i915-rs device {node}: {e}"))?;
-            Ok(Box::new(Vp8HwDecoder::new(dev)?))
+            Ok(Box::new(Vp8HwDecoder::new(dev, zero_copy)?))
         }
         _ => bail!("codec {} is not supported by i915-rs hardware decode", track.codec),
     }

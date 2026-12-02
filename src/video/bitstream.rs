@@ -80,7 +80,7 @@ impl AvccToAnnexB {
             out.extend_from_slice(&self.param_sets_annex_b);
             self.sent_params = true;
         }
-        if self.passthrough_annex_b || has_annex_b_start_code(packet) {
+        if self.passthrough_annex_b {
             out.extend_from_slice(packet);
             return;
         }
@@ -166,7 +166,7 @@ impl HvccToAnnexB {
             out.extend_from_slice(&self.param_sets_annex_b);
             self.sent_params = true;
         }
-        if self.passthrough_annex_b || has_annex_b_start_code(packet) {
+        if self.passthrough_annex_b {
             out.extend_from_slice(packet);
             return;
         }

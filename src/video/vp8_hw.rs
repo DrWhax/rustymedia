@@ -1,12 +1,15 @@
 //! Pure-Rust RFC 6386 VP8 frame header parser + Intel Gen12 `i915-rs` hardware VP8 decoder.
 
-use super::{VideoDecoder, VideoFrame};
+use super::hw_zc::alloc_surface_id;
+use super::{DmabufSurface, I915_FORMAT_MOD_Y_TILED, VideoDecoder, VideoFrame};
 use crate::demux::Packet;
 use anyhow::{Result, anyhow, bail};
 use i915_rs::drm::{Bo, Context, Device};
 use i915_rs::legacy::{Vp8Params, Vp8State, decode_vp8};
 use i915_rs::surface::{Detile, Nv12Layout};
+use std::os::fd::OwnedFd;
 use std::rc::Rc;
+use std::sync::Arc;
 use vp8_decoder::tables::{
     COEFF_UPDATE_PROBS, DEFAULT_COEFF_PROBS, DEFAULT_MV_PROBS, DEFAULT_UV_MODE_PROBS,
     DEFAULT_YMODE_PROBS, KF_UV_MODE_PROBS, KF_YMODE_PROBS, MV_UPDATE_PROBS,
@@ -130,6 +133,9 @@ struct LoopFilterDeltaState {
 
 struct RefSurface {
     bo: Bo,
+    layout: Nv12Layout,
+    dmabuf: Option<(Arc<OwnedFd>, u64)>,
+    guard: Arc<()>,
 }
 
 pub struct Vp8HwDecoder {
@@ -137,33 +143,66 @@ pub struct Vp8HwDecoder {
     ctx: Context,
     state: Vp8State,
     detile: Detile,
+    zero_copy: bool,
     width: u32,
     height: u32,
     probs: PersistentProbs,
     seg: SegmentState,
     lf_deltas: LoopFilterDeltaState,
+    pool: Vec<Rc<RefSurface>>,
     ref_last: Option<Rc<RefSurface>>,
     ref_golden: Option<Rc<RefSurface>>,
     ref_altref: Option<Rc<RefSurface>>,
 }
 
 impl Vp8HwDecoder {
-    pub fn new(dev: Device) -> Result<Self> {
+    pub fn new(dev: Device, zero_copy: bool) -> Result<Self> {
         let ctx = dev.create_context()?;
         Ok(Self {
             dev,
             ctx,
             state: Vp8State::default(),
             detile: Detile::default(),
+            zero_copy,
             width: 0,
             height: 0,
             probs: PersistentProbs::default(),
             seg: SegmentState::default(),
             lf_deltas: LoopFilterDeltaState::default(),
+            pool: Vec::new(),
             ref_last: None,
             ref_golden: None,
             ref_altref: None,
         })
+    }
+
+    fn acquire_surface(&mut self, layout: Nv12Layout) -> Result<Rc<RefSurface>> {
+        self.pool.retain(|s| {
+            s.layout == layout || Rc::strong_count(s) > 1 || Arc::strong_count(&s.guard) > 1
+        });
+        if let Some(s) = self.pool.iter().find(|s| {
+            s.layout == layout
+                && Rc::strong_count(s) == 1
+                && Arc::strong_count(&s.guard) == 1
+                && s.bo.waiter().is_none()
+        }) {
+            return Ok(s.clone());
+        }
+        let bo = self.dev.create_bo(layout.size())?;
+        let dmabuf = if self.zero_copy {
+            let fd = Arc::new(bo.export_dmabuf()?);
+            Some((fd, alloc_surface_id()))
+        } else {
+            None
+        };
+        let s = Rc::new(RefSurface {
+            bo,
+            layout,
+            dmabuf,
+            guard: Arc::new(()),
+        });
+        self.pool.push(s.clone());
+        Ok(s)
     }
 
     fn decode_vp8_frame(&mut self, data: &[u8], pts_ns: i64) -> Result<Option<VideoFrame>> {
@@ -486,12 +525,12 @@ impl Vp8HwDecoder {
             partition_size,
         };
 
-        // Allocate macroblock-aligned Y-tiled NV12 destination surface
+        // Acquire macroblock-aligned Y-tiled NV12 destination surface
         let layout = Nv12Layout::new(
             self.width.next_multiple_of(16),
             self.height.next_multiple_of(16),
         );
-        let dest_bo = self.dev.create_bo(layout.size())?;
+        let current = self.acquire_surface(layout)?;
         let refs = [
             self.ref_last.as_ref().map(|r| &r.bo),
             self.ref_golden.as_ref().map(|r| &r.bo),
@@ -504,58 +543,85 @@ impl Vp8HwDecoder {
             &mut self.state,
             &params,
             data,
-            &dest_bo,
+            &current.bo,
             &layout,
             refs,
         )
         .map_err(|e| anyhow!("i915-rs VP8 hardware decode error: {e}"))?;
-
-        if !dest_bo.wait(5_000_000_000)? {
-            bail!("i915-rs VP8 hardware decode timed out");
-        }
 
         // Restore probs if not persistent
         if let Some(prev) = saved_probs {
             self.probs = prev;
         }
 
-        // Wait for GPU completion and detile if visible
         let out_frame = if show_frame {
-            let crop = [0, layout.width - self.width, 0, layout.height - self.height];
-            let mut nv12 = Vec::new();
-            let map = dest_bo.map()?;
-            let done = match layout.detile_direct(
-                dest_bo.size(),
-                |band, out| map.scatter(band, out),
-                crop,
-                &mut nv12,
-            )? {
-                Some(done) => done,
-                None => {
-                    nv12.clear();
-                    let read = |at: usize, into: &mut [u8]| map.read(at, into);
-                    layout.detile(dest_bo.size(), read, crop, 1, &mut self.detile, &mut nv12)?
+            if let Some((ref fd, surface_id)) = current.dmabuf {
+                let dmabuf = DmabufSurface {
+                    fd: Arc::clone(fd),
+                    surface_id,
+                    coded_width: layout.width,
+                    coded_height: layout.height,
+                    crop_x: 0,
+                    crop_y: 0,
+                    pitch: layout.pitch,
+                    chroma_offset: layout.pitch * layout.aligned_height,
+                    modifier: I915_FORMAT_MOD_Y_TILED,
+                    _display_guard: Some(Arc::clone(&current.guard)),
+                };
+                Some(VideoFrame::from_dmabuf(
+                    self.width,
+                    self.height,
+                    8,
+                    dmabuf,
+                    pts_ns,
+                    self.backend_name(),
+                ))
+            } else {
+                if !current.bo.wait(5_000_000_000)? {
+                    bail!("i915-rs VP8 hardware decode timed out");
                 }
-            };
-            drop(map);
-            if !done {
-                bail!("VP8 hardware detile failed");
+                let crop = [0, layout.width - self.width, 0, layout.height - self.height];
+                let mut nv12 = Vec::new();
+                let map = current.bo.map()?;
+                let done = match layout.detile_direct(
+                    current.bo.size(),
+                    |band, out| map.scatter(band, out),
+                    crop,
+                    &mut nv12,
+                )? {
+                    Some(done) => done,
+                    None => {
+                        nv12.clear();
+                        let read = |at: usize, into: &mut [u8]| map.read(at, into);
+                        layout.detile(
+                            current.bo.size(),
+                            read,
+                            crop,
+                            1,
+                            &mut self.detile,
+                            &mut nv12,
+                        )?
+                    }
+                };
+                drop(map);
+                if !done {
+                    bail!("VP8 hardware detile failed");
+                }
+                Some(VideoFrame::from_nv12_or_p010(
+                    self.width,
+                    self.height,
+                    8,
+                    nv12,
+                    pts_ns,
+                    self.backend_name(),
+                    true,
+                ))
             }
-            Some(VideoFrame::from_nv12_or_p010(
-                self.width,
-                self.height,
-                8,
-                nv12,
-                pts_ns,
-                "i915-rs HW (VP8)",
-                true,
-            ))
         } else {
             None
         };
 
         // Update reference frame slots (RFC 6386 Section 9.7)
-        let current = Rc::new(RefSurface { bo: dest_bo });
         if key_frame {
             self.ref_last = Some(current.clone());
             self.ref_golden = Some(current.clone());
@@ -610,6 +676,7 @@ impl VideoDecoder for Vp8HwDecoder {
         self.ref_last = None;
         self.ref_golden = None;
         self.ref_altref = None;
+        self.pool.clear();
         self.probs = PersistentProbs::default();
         self.seg = SegmentState::default();
         self.lf_deltas = LoopFilterDeltaState::default();
@@ -617,7 +684,11 @@ impl VideoDecoder for Vp8HwDecoder {
     }
 
     fn backend_name(&self) -> &'static str {
-        "i915-rs HW (VP8)"
+        if self.zero_copy {
+            "i915-rs ZC (VP8)"
+        } else {
+            "i915-rs HW (VP8)"
+        }
     }
 
     fn is_hardware(&self) -> bool {

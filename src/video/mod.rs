@@ -1,12 +1,49 @@
 pub mod bitstream;
 #[cfg(all(target_os = "linux", feature = "hw-i915"))]
 pub mod hw_i915;
+#[cfg(all(target_os = "linux", feature = "hw-i915"))]
+pub mod hw_zc;
 pub mod sw;
 #[cfg(all(target_os = "linux", feature = "hw-i915"))]
 pub mod vp8_hw;
 
 use crate::demux::{Packet, VideoCodec, VideoTrackInfo};
 use anyhow::{Result, bail};
+#[cfg(target_os = "linux")]
+use std::os::fd::OwnedFd;
+#[cfg(target_os = "linux")]
+use std::sync::Arc;
+
+/// Intel Gen12 Y-tiled DRM format modifier (`I915_FORMAT_MOD_Y_TILED`).
+#[cfg(target_os = "linux")]
+pub const I915_FORMAT_MOD_Y_TILED: u64 = (1u64 << 56) | 2;
+
+/// Zero-copy GPU-resident NV12/P010 surface exported via DMA-BUF.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone)]
+pub struct DmabufSurface {
+    /// Exported PRIME DMA-BUF file descriptor (shared across pooled reuses).
+    pub fd: Arc<OwnedFd>,
+    /// Non-zero stable ID for pooled surfaces so the GL renderer can cache EGLImages/textures.
+    /// Zero indicates a one-shot DMA-BUF imported and released per frame.
+    pub surface_id: u64,
+    /// Full coded luma plane width in pixels (before cropping).
+    pub coded_width: u32,
+    /// Full coded luma plane height in pixels (before cropping).
+    pub coded_height: u32,
+    /// Left crop offset in luma pixels.
+    pub crop_x: u32,
+    /// Top crop offset in luma pixels.
+    pub crop_y: u32,
+    /// Row stride in bytes (shared by luma and interleaved chroma planes).
+    pub pitch: u32,
+    /// Byte offset of the interleaved UV plane (`pitch * aligned_height`).
+    pub chroma_offset: u32,
+    /// DRM format modifier describing tiling (e.g. `I915_FORMAT_MOD_Y_TILED`).
+    pub modifier: u64,
+    /// Keeps pooled decoder surfaces from being overwritten while queued or displayed.
+    pub _display_guard: Option<Arc<()>>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PixelFormat {
@@ -34,9 +71,43 @@ pub struct VideoFrame {
     pub data: Vec<u8>,
     pub backend: &'static str,
     pub is_hardware: bool,
+    #[cfg(target_os = "linux")]
+    pub dmabuf: Option<DmabufSurface>,
 }
 
 impl VideoFrame {
+    /// Create a zero-copy GPU DMA-BUF frame (no CPU pixel buffer allocated).
+    #[cfg(target_os = "linux")]
+    pub fn from_dmabuf(
+        width: u32,
+        height: u32,
+        bit_depth: u8,
+        dmabuf: DmabufSurface,
+        pts_ns: i64,
+        backend: &'static str,
+    ) -> Self {
+        let format = if bit_depth > 8 {
+            PixelFormat::P010
+        } else {
+            PixelFormat::Nv12
+        };
+        Self {
+            width,
+            height,
+            pts_ns,
+            format,
+            bit_depth,
+            y_stride: dmabuf.pitch as usize,
+            uv_stride: dmabuf.pitch as usize,
+            u_offset: dmabuf.chroma_offset as usize,
+            v_offset: dmabuf.chroma_offset as usize,
+            data: Vec::new(),
+            backend,
+            is_hardware: true,
+            dmabuf: Some(dmabuf),
+        }
+    }
+
     /// Create a packed NV12 or P010 frame directly from `i915-rs` frame bytes.
     pub fn from_nv12_or_p010(
         width: u32,
@@ -68,6 +139,8 @@ impl VideoFrame {
             data: nv12,
             backend,
             is_hardware,
+            #[cfg(target_os = "linux")]
+            dmabuf: None,
         }
     }
 
@@ -133,6 +206,8 @@ impl VideoFrame {
             data,
             backend,
             is_hardware: false,
+            #[cfg(target_os = "linux")]
+            dmabuf: None,
         }
     }
 
@@ -265,6 +340,7 @@ pub fn create_video_decoder(
     track: &VideoTrackInfo,
     pref: DecodePreference,
     render_node: Option<&str>,
+    zero_copy: bool,
 ) -> Result<Box<dyn VideoDecoder>> {
     match track.codec {
         VideoCodec::Wmv2 | VideoCodec::Wmv3 | VideoCodec::Vc1 => {
@@ -275,7 +351,7 @@ pub fn create_video_decoder(
 
     #[cfg(all(target_os = "linux", feature = "hw-i915"))]
     if pref != DecodePreference::SoftwareOnly {
-        match hw_i915::create_hw_decoder(track, render_node) {
+        match hw_i915::create_hw_decoder(track, render_node, zero_copy) {
             Ok(dec) => {
                 log::info!(
                     "Video track {} ({}) using {} hardware decoder",
@@ -298,7 +374,7 @@ pub fn create_video_decoder(
     }
 
     #[cfg(not(all(target_os = "linux", feature = "hw-i915")))]
-    let _ = render_node;
+    let _ = (render_node, zero_copy);
 
     if track.codec == VideoCodec::Vp8 {
         return Ok(Box::new(sw::Vp8SwDecoder::new()));
