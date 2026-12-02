@@ -168,6 +168,7 @@ impl AsfDemuxer {
                 height: vs.height,
                 fps: None,
                 extradata: vs.extra_data.clone(),
+                color: crate::demux::ColorInfo::default(),
                 language: None,
                 name: None,
             });
@@ -214,6 +215,7 @@ impl AsfDemuxer {
             video_tracks,
             audio_tracks,
             subtitle_tracks: Vec::new(),
+            chapters: Vec::new(),
         };
 
         Ok(Self {

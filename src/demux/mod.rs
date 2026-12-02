@@ -112,6 +112,7 @@ pub enum SubtitleCodec {
     Ass,
     WebVtt,
     MovText,
+    Pgs,
 }
 
 impl std::fmt::Display for SubtitleCodec {
@@ -121,8 +122,88 @@ impl std::fmt::Display for SubtitleCodec {
             Self::Ass => write!(f, "ASS/SSA"),
             Self::WebVtt => write!(f, "WebVTT"),
             Self::MovText => write!(f, "MOV Text"),
+            Self::Pgs => write!(f, "PGS"),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColorMatrix {
+    #[default]
+    Auto,
+    Bt601,
+    Bt709,
+    Bt2020,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColorTransfer {
+    #[default]
+    Sdr,
+    /// SMPTE ST 2084 (HDR10 / PQ)
+    Pq,
+    /// ARIB STD-B67 (HLG)
+    Hlg,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColorPrimaries {
+    #[default]
+    Auto,
+    Bt709,
+    Bt2020,
+    DisplayP3,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ColorInfo {
+    pub matrix: ColorMatrix,
+    pub transfer: ColorTransfer,
+    pub primaries: ColorPrimaries,
+    pub full_range: bool,
+    /// Peak content luminance in nits (MaxCLL, 0 = default 1000 nits for HDR).
+    pub max_cll: u16,
+}
+
+impl ColorInfo {
+    pub fn from_cicp(primaries: u16, transfer: u16, matrix: u16, full_range: bool) -> Self {
+        let p = match primaries {
+            9 => ColorPrimaries::Bt2020,
+            11 | 12 => ColorPrimaries::DisplayP3,
+            1 => ColorPrimaries::Bt709,
+            _ => ColorPrimaries::Auto,
+        };
+        let t = match transfer {
+            16 => ColorTransfer::Pq,
+            18 => ColorTransfer::Hlg,
+            _ => ColorTransfer::Sdr,
+        };
+        let m = match matrix {
+            9 | 10 => ColorMatrix::Bt2020,
+            1 => ColorMatrix::Bt709,
+            5 | 6 => ColorMatrix::Bt601,
+            _ => ColorMatrix::Auto,
+        };
+        Self {
+            matrix: m,
+            transfer: t,
+            primaries: p,
+            full_range,
+            max_cll: 0,
+        }
+    }
+
+    pub fn is_hdr(&self) -> bool {
+        matches!(self.transfer, ColorTransfer::Pq | ColorTransfer::Hlg)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ChapterInfo {
+    pub start_ns: i64,
+    #[allow(dead_code)]
+    pub end_ns: Option<i64>,
+    pub title: String,
 }
 
 #[derive(Debug, Clone)]
@@ -134,6 +215,7 @@ pub struct VideoTrackInfo {
     pub height: u32,
     pub fps: Option<f64>,
     pub extradata: Vec<u8>,
+    pub color: ColorInfo,
     pub language: Option<String>,
     pub name: Option<String>,
 }
@@ -188,6 +270,7 @@ pub struct MediaInfo {
     pub video_tracks: Vec<VideoTrackInfo>,
     pub audio_tracks: Vec<AudioTrackInfo>,
     pub subtitle_tracks: Vec<SubtitleTrackInfo>,
+    pub chapters: Vec<ChapterInfo>,
 }
 
 #[derive(Debug, Clone)]

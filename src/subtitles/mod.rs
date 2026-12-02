@@ -1,8 +1,12 @@
 //! Pure-Rust subtitle parser and track manager supporting SRT, WebVTT, ASS/SSA,
-//! and embedded container subtitles (MKV S_TEXT/UTF8, S_TEXT/ASS, S_TEXT/WEBVTT, MP4 tx3g/wvtt).
+//! Blu-ray PGS bitmaps (`S_HDMV/PGS` / `.sup`), and embedded container subtitles.
+
+pub mod pgs;
 
 use crate::demux::{Packet, SubtitleCodec};
 use anyhow::{Context, Result};
+pub use pgs::BitmapSubtitle;
+use pgs::{PgsDecoder, PgsEvent};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -53,6 +57,7 @@ pub struct SubtitleCue {
     pub end_ns: i64,
     pub alignment: SubAlignment,
     pub lines: Vec<Vec<StyledSpan>>,
+    pub bitmap: Option<BitmapSubtitle>,
 }
 
 impl SubtitleCue {
@@ -85,6 +90,7 @@ pub struct SubtitleTrack {
     pub codec: SubtitleCodec,
     pub cues: Vec<SubtitleCue>,
     ass_styles: HashMap<String, AssStyle>,
+    pgs_dec: Option<PgsDecoder>,
 }
 
 impl SubtitleTrack {
@@ -100,18 +106,23 @@ impl SubtitleTrack {
         } else {
             HashMap::new()
         };
+        let pgs_dec = if codec == SubtitleCodec::Pgs {
+            Some(PgsDecoder::new())
+        } else {
+            None
+        };
         Self {
             label,
             source_track_id: Some(track_id),
             codec,
             cues: Vec::new(),
             ass_styles,
+            pgs_dec,
         }
     }
 
     pub fn from_file(path: &Path) -> Result<Self> {
         let raw = fs::read(path).with_context(|| format!("read subtitle {}", path.display()))?;
-        let text = decode_subtitle_bytes(&raw);
         let label = path
             .file_name()
             .and_then(|s| s.to_str())
@@ -122,6 +133,23 @@ impl SubtitleTrack {
             .extension()
             .and_then(|s| s.to_str())
             .map(|s| s.to_ascii_lowercase());
+
+        if ext.as_deref() == Some("sup") || raw.starts_with(b"PG") {
+            let mut track = Self {
+                label,
+                source_track_id: None,
+                codec: SubtitleCodec::Pgs,
+                cues: Vec::new(),
+                ass_styles: HashMap::new(),
+                pgs_dec: None,
+            };
+            for ev in PgsDecoder::parse_sup_file(&raw) {
+                track.apply_pgs_event(ev);
+            }
+            return Ok(track);
+        }
+
+        let text = decode_subtitle_bytes(&raw);
 
         let (codec, cues, ass_styles) = if ext.as_deref() == Some("ass")
             || ext.as_deref() == Some("ssa")
@@ -142,11 +170,61 @@ impl SubtitleTrack {
             codec,
             cues,
             ass_styles,
+            pgs_dec: None,
         })
+    }
+
+    fn apply_pgs_event(&mut self, ev: PgsEvent) {
+        match ev {
+            PgsEvent::Clear { pts_ns } => {
+                if let Some(last) = self.cues.last_mut() {
+                    if last.bitmap.is_some() && pts_ns >= last.start_ns {
+                        last.end_ns = pts_ns;
+                    }
+                }
+            }
+            PgsEvent::Display { pts_ns, bitmap } => {
+                if let Some(last) = self.cues.last_mut() {
+                    if last.bitmap.is_some() && pts_ns >= last.start_ns && last.end_ns > pts_ns {
+                        last.end_ns = pts_ns;
+                    }
+                }
+                // Avoid duplicates on seek re-reads
+                if !self
+                    .cues
+                    .iter()
+                    .any(|c| c.bitmap.is_some() && (c.start_ns - pts_ns).abs() < 1_000_000)
+                {
+                    self.cues.push(SubtitleCue {
+                        start_ns: pts_ns,
+                        end_ns: pts_ns + 10_000_000_000, // default 10s until Clear event arrives
+                        alignment: SubAlignment::BottomCenter,
+                        lines: Vec::new(),
+                        bitmap: Some(bitmap),
+                    });
+                    // Keep memory bounded for streaming embedded PGS tracks
+                    if self.source_track_id.is_some() && self.cues.len() > 48 {
+                        let excess = self.cues.len() - 48;
+                        self.cues.drain(0..excess);
+                    }
+                }
+            }
+        }
     }
 
     /// Push a demuxed embedded subtitle packet into this track.
     pub fn push_packet(&mut self, pkt: &Packet) {
+        if self.codec == SubtitleCodec::Pgs {
+            let events = self
+                .pgs_dec
+                .get_or_insert_with(PgsDecoder::new)
+                .push_packet(&pkt.data, pkt.pts_ns);
+            for ev in events {
+                self.apply_pgs_event(ev);
+            }
+            return;
+        }
+
         let start_ns = pkt.pts_ns;
         let dur_ns = if pkt.duration_ns > 0 {
             pkt.duration_ns as i64
@@ -156,6 +234,7 @@ impl SubtitleTrack {
         let end_ns = start_ns + dur_ns;
 
         let cue = match self.codec {
+            SubtitleCodec::Pgs => return,
             SubtitleCodec::SubRip | SubtitleCodec::WebVtt => {
                 let text = extract_text_packet(&pkt.data, self.codec);
                 if text.trim().is_empty() {
@@ -167,6 +246,7 @@ impl SubtitleTrack {
                     end_ns,
                     alignment,
                     lines,
+                    bitmap: None,
                 }
             }
             SubtitleCodec::MovText => {
@@ -180,6 +260,7 @@ impl SubtitleTrack {
                     end_ns,
                     alignment,
                     lines,
+                    bitmap: None,
                 }
             }
             SubtitleCodec::Ass => {
@@ -205,6 +286,7 @@ impl SubtitleTrack {
                     end_ns,
                     alignment,
                     lines,
+                    bitmap: None,
                 }
             }
         };
@@ -247,7 +329,7 @@ pub fn discover_sidecar_subtitles(video_path: &Path) -> Vec<PathBuf> {
                 .extension()
                 .and_then(|e| e.to_str())
                 .map(|s| s.to_ascii_lowercase());
-            if !matches!(ext.as_deref(), Some("srt" | "vtt" | "ass" | "ssa")) {
+            if !matches!(ext.as_deref(), Some("srt" | "vtt" | "ass" | "ssa" | "sup")) {
                 continue;
             }
             if let Some(sub_stem) = p.file_stem().and_then(|s| s.to_str()) {
@@ -352,6 +434,7 @@ pub fn parse_srt(input: &str) -> Vec<SubtitleCue> {
                         end_ns,
                         alignment,
                         lines: styled,
+                        bitmap: None,
                     });
                 }
                 continue;
@@ -401,6 +484,7 @@ pub fn parse_vtt(input: &str) -> Vec<SubtitleCue> {
                         end_ns,
                         alignment: final_align,
                         lines: styled,
+                        bitmap: None,
                     });
                 }
                 continue;
@@ -569,6 +653,7 @@ fn parse_ass_document(input: &str, styles: &HashMap<String, AssStyle>) -> Vec<Su
                         end_ns: e,
                         alignment,
                         lines: styled,
+                        bitmap: None,
                     });
                 }
             }

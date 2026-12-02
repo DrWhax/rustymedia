@@ -1,7 +1,7 @@
 //! Multi-threaded video/audio/subtitle playback engine with A/V synchronization and seeking.
 
 use crate::audio::{AudioOutput, create_audio_decoder};
-use crate::demux::{MediaInfo, TrackKind, open_demuxer};
+use crate::demux::{ChapterInfo, ColorInfo, MediaInfo, TrackKind, open_demuxer};
 use crate::subtitles::{SubtitleCue, SubtitleTrack, discover_sidecar_subtitles};
 use crate::video::{DecodePreference, PixelFormat, VideoFrame, create_video_decoder};
 use anyhow::{Context, Result};
@@ -266,6 +266,71 @@ impl Player {
             .duration
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.0)
+    }
+
+    pub fn video_color(&self) -> ColorInfo {
+        self.info
+            .video_tracks
+            .first()
+            .map(|v| v.color)
+            .unwrap_or_default()
+    }
+
+    pub fn chapters(&self) -> &[ChapterInfo] {
+        &self.info.chapters
+    }
+
+    pub fn chapter_at_secs(&self, secs: f64) -> Option<(usize, &ChapterInfo)> {
+        if self.info.chapters.is_empty() {
+            return None;
+        }
+        let target_ns = (secs * 1e9) as i64;
+        let idx = self
+            .info
+            .chapters
+            .partition_point(|c| c.start_ns <= target_ns)
+            .saturating_sub(1);
+        self.info.chapters.get(idx).map(|c| (idx, c))
+    }
+
+    pub fn next_chapter(&mut self) -> Option<String> {
+        if self.info.chapters.is_empty() {
+            return None;
+        }
+        let now_ns = self.position_ns() + 250_000_000;
+        let next = self
+            .info
+            .chapters
+            .iter()
+            .find(|c| c.start_ns > now_ns)?;
+        let start_s = next.start_ns as f64 / 1e9;
+        let title = next.title.clone();
+        self.seek_secs(start_s);
+        Some(title)
+    }
+
+    pub fn prev_chapter(&mut self) -> Option<String> {
+        if self.info.chapters.is_empty() {
+            return None;
+        }
+        // Jump to previous chapter if within 2.5s of current chapter start, else restart current chapter
+        let now_ns = self.position_ns();
+        let cur_idx = self
+            .info
+            .chapters
+            .partition_point(|c| c.start_ns <= now_ns)
+            .saturating_sub(1);
+        let cur = &self.info.chapters[cur_idx];
+        let target_idx = if now_ns - cur.start_ns < 2_500_000_000 && cur_idx > 0 {
+            cur_idx - 1
+        } else {
+            cur_idx
+        };
+        let target = &self.info.chapters[target_idx];
+        let start_s = target.start_ns as f64 / 1e9;
+        let title = target.title.clone();
+        self.seek_secs(start_s);
+        Some(title)
     }
 
     pub fn position_ns(&self) -> i64 {

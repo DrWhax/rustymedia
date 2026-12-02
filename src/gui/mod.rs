@@ -4,6 +4,8 @@
 
 pub mod video_gl;
 
+use crate::config::AppState;
+use crate::platform::{PlatformBridge, PlatformCmd, PlaybackSnapshot};
 use crate::player::Player;
 use crate::playlist::{Playlist, RepeatMode, is_subtitle_file};
 use crate::subtitles::{SubAlignment, SubtitleCue};
@@ -67,6 +69,10 @@ struct RustyMediaApp {
     playlist: Playlist,
     show_queue: bool,
 
+    state: AppState,
+    platform: PlatformBridge,
+    pgs_tex: Option<(u64, egui::TextureHandle)>,
+
     gl_renderer: Arc<Mutex<Option<VideoGlRenderer>>>,
     decode_pref: DecodePreference,
     render_node: Option<String>,
@@ -108,10 +114,19 @@ impl RustyMediaApp {
             Arc::new(Mutex::new(None))
         };
 
+        let saved_state = AppState::load();
+        let mut playlist = Playlist::new();
+        playlist.repeat = saved_state.repeat;
+        playlist.shuffle = saved_state.shuffle;
+
+        let wake_ctx = cc.egui_ctx.clone();
         let mut app = Self {
             player: None,
-            playlist: Playlist::new(),
+            playlist,
             show_queue: false,
+            state: saved_state,
+            platform: PlatformBridge::start(move || wake_ctx.request_repaint()),
+            pgs_tex: None,
             gl_renderer,
             decode_pref: cfg.decode_pref,
             render_node: cfg.render_node,
@@ -132,7 +147,7 @@ impl RustyMediaApp {
                 if added > 1 {
                     app.show_queue = true;
                 }
-                app.play_queue_index(0, cfg.initial_subtitle.as_deref(), false);
+                app.play_queue_index(0, cfg.initial_subtitle.as_deref(), true);
             }
         }
         app
@@ -153,6 +168,19 @@ impl RustyMediaApp {
                 pos
             };
             self.playlist.save_current_position(saved);
+            self.state.volume = p.volume();
+            self.state.muted = p.is_muted();
+            self.state.subtitle_enabled = p.subtitles_enabled;
+            self.state.subtitle_font_scale = p.subtitle_font_scale;
+            self.state.subtitle_bg_opacity = p.subtitle_bg_opacity;
+            self.state.repeat = self.playlist.repeat;
+            self.state.shuffle = self.playlist.shuffle;
+            self.state.set_resume(&p.path, pos, dur);
+            self.state.save();
+        } else {
+            self.state.repeat = self.playlist.repeat;
+            self.state.shuffle = self.playlist.shuffle;
+            self.state.save();
         }
     }
 
@@ -161,9 +189,32 @@ impl RustyMediaApp {
         let Some(item) = self.playlist.items.get(idx).cloned() else {
             return;
         };
-        let prev_vol = self.player.as_ref().map(|p| p.volume()).unwrap_or(1.0);
-        let prev_muted = self.player.as_ref().map(|p| p.is_muted()).unwrap_or(false);
+        let prev_vol = self
+            .player
+            .as_ref()
+            .map(|p| p.volume())
+            .unwrap_or(self.state.volume);
+        let prev_muted = self
+            .player
+            .as_ref()
+            .map(|p| p.is_muted())
+            .unwrap_or(self.state.muted);
         let prev_speed = self.player.as_ref().map(|p| p.speed()).unwrap_or(1.0);
+        let sub_enabled = self
+            .player
+            .as_ref()
+            .map(|p| p.subtitles_enabled)
+            .unwrap_or(self.state.subtitle_enabled);
+        let sub_scale = self
+            .player
+            .as_ref()
+            .map(|p| p.subtitle_font_scale)
+            .unwrap_or(self.state.subtitle_font_scale);
+        let sub_bg = self
+            .player
+            .as_ref()
+            .map(|p| p.subtitle_bg_opacity)
+            .unwrap_or(self.state.subtitle_bg_opacity);
 
         let zero_copy = self
             .gl_renderer
@@ -187,8 +238,25 @@ impl RustyMediaApp {
                 if (prev_speed - 1.0).abs() > 0.01 {
                     p.set_speed(prev_speed);
                 }
-                if resume && item.last_position_secs > 1.0 {
-                    p.seek_secs(item.last_position_secs);
+                p.subtitles_enabled = sub_enabled;
+                p.subtitle_font_scale = sub_scale;
+                p.subtitle_bg_opacity = sub_bg;
+
+                let resume_pos = if resume {
+                    if item.last_position_secs > 1.0 {
+                        Some(item.last_position_secs)
+                    } else {
+                        self.state.get_resume(&item.path)
+                    }
+                } else {
+                    None
+                };
+                if let Some(pos_s) = resume_pos {
+                    let dur_s = p.duration_secs();
+                    if pos_s > 5.0 && (dur_s <= 0.0 || pos_s + 10.0 < dur_s) {
+                        p.seek_secs(pos_s);
+                        self.toast(format!("Resumed at {}", format_time(pos_s)));
+                    }
                 }
 
                 let title = p.info.title.clone();
@@ -198,6 +266,7 @@ impl RustyMediaApp {
                     .update_current_metadata(title.as_deref(), dur);
 
                 self.player = Some(p);
+                self.pgs_tex = None;
                 self.error_banner = None;
                 self.scrubbing = false;
                 self.popover = ActivePopover::None;
@@ -328,7 +397,7 @@ impl RustyMediaApp {
     fn open_subtitle_dialog(&mut self) {
         let picked = rfd::FileDialog::new()
             .set_title("Load Subtitles")
-            .add_filter("Subtitles", &["srt", "vtt", "ass", "ssa"])
+            .add_filter("Subtitles", &["srt", "vtt", "ass", "ssa", "sup"])
             .add_filter("All Files", &["*"])
             .pick_file();
         if let Some(path) = picked {
@@ -408,26 +477,32 @@ impl RustyMediaApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context, queue_rect: Option<Rect>) {
-        let (shift, scroll_y, hover_pos, pressed_keys): (bool, f32, Option<Pos2>, Vec<Key>) =
-            ctx.input(|i| {
-                let mut keys = Vec::new();
-                for ev in &i.events {
-                    if let egui::Event::Key {
-                        key,
-                        pressed: true,
-                        ..
-                    } = ev
-                    {
-                        keys.push(*key);
-                    }
+        let (shift, ctrl, scroll_y, hover_pos, pressed_keys): (
+            bool,
+            bool,
+            f32,
+            Option<Pos2>,
+            Vec<Key>,
+        ) = ctx.input(|i| {
+            let mut keys = Vec::new();
+            for ev in &i.events {
+                if let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    ..
+                } = ev
+                {
+                    keys.push(*key);
                 }
-                (
-                    i.modifiers.shift,
-                    i.smooth_scroll_delta.y,
-                    i.pointer.hover_pos(),
-                    keys,
-                )
-            });
+            }
+            (
+                i.modifiers.shift,
+                i.modifiers.ctrl,
+                i.smooth_scroll_delta.y,
+                i.pointer.hover_pos(),
+                keys,
+            )
+        });
 
         // Mouse wheel adjusts volume when scrolling over the video area (not over queue or popover)
         let over_queue = queue_rect
@@ -452,17 +527,29 @@ impl RustyMediaApp {
                     }
                 }
                 Key::ArrowLeft => {
-                    let delta = if shift { -30.0 } else { -5.0 };
-                    if let Some(ref mut p) = self.player {
-                        p.seek_relative_secs(delta);
-                        self.toast(format!("{delta:+.0}s"));
+                    if ctrl {
+                        if let Some(title) = self.player.as_mut().and_then(|p| p.prev_chapter()) {
+                            self.toast(format!("Chapter: {title}"));
+                        }
+                    } else {
+                        let delta = if shift { -30.0 } else { -5.0 };
+                        if let Some(ref mut p) = self.player {
+                            p.seek_relative_secs(delta);
+                            self.toast(format!("{delta:+.0}s"));
+                        }
                     }
                 }
                 Key::ArrowRight => {
-                    let delta = if shift { 30.0 } else { 5.0 };
-                    if let Some(ref mut p) = self.player {
-                        p.seek_relative_secs(delta);
-                        self.toast(format!("{delta:+.0}s"));
+                    if ctrl {
+                        if let Some(title) = self.player.as_mut().and_then(|p| p.next_chapter()) {
+                            self.toast(format!("Chapter: {title}"));
+                        }
+                    } else {
+                        let delta = if shift { 30.0 } else { 5.0 };
+                        if let Some(ref mut p) = self.player {
+                            p.seek_relative_secs(delta);
+                            self.toast(format!("{delta:+.0}s"));
+                        }
                     }
                 }
                 Key::ArrowUp => {
@@ -607,6 +694,7 @@ impl RustyMediaApp {
 
 impl eframe::App for RustyMediaApp {
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        self.save_active_position();
         self.player = None;
         if let Some(gl) = gl {
             if let Ok(mut guard) = self.gl_renderer.lock() {
@@ -619,6 +707,53 @@ impl eframe::App for RustyMediaApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+
+        // Poll MPRIS2 D-Bus commands (media keys, Noctalia/Waybar widgets, playerctl)
+        for cmd in self.platform.poll_commands() {
+            log::debug!("GUI handling MPRIS2 {cmd:?}");
+            self.last_interaction = Instant::now();
+            match cmd {
+                PlatformCmd::Play => {
+                    if let Some(ref mut p) = self.player {
+                        p.set_paused(false);
+                    }
+                }
+                PlatformCmd::Pause => {
+                    if let Some(ref mut p) = self.player {
+                        p.set_paused(true);
+                    }
+                }
+                PlatformCmd::PlayPause => {
+                    if let Some(ref mut p) = self.player {
+                        p.toggle_pause();
+                    }
+                }
+                PlatformCmd::Stop => {
+                    self.save_active_position();
+                    self.player = None;
+                }
+                PlatformCmd::Next => self.play_next(true),
+                PlatformCmd::Previous => self.play_prev(),
+                PlatformCmd::SeekOffsetSecs(delta) => {
+                    if let Some(ref mut p) = self.player {
+                        p.seek_relative_secs(delta);
+                    }
+                }
+                PlatformCmd::SetPositionSecs(pos) => {
+                    if let Some(ref mut p) = self.player {
+                        p.seek_secs(pos);
+                    }
+                }
+                PlatformCmd::SetVolume(vol) => {
+                    if let Some(ref mut p) = self.player {
+                        p.set_volume(vol);
+                    }
+                }
+                PlatformCmd::Quit => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
 
         if let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) {
             if self.last_mouse_pos != Some(pos) {
@@ -654,6 +789,37 @@ impl eframe::App for RustyMediaApp {
                     self.play_queue_index(next_idx, None, false);
                 }
             }
+        }
+
+        // Sync live playback snapshot to session D-Bus (MPRIS2 + niri ScreenSaver idle inhibit)
+        {
+            let snap = if let Some(ref p) = self.player {
+                let title = p
+                    .info
+                    .title
+                    .clone()
+                    .or_else(|| {
+                        p.path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .map(|s| s.to_string())
+                    })
+                    .unwrap_or_default();
+                PlaybackSnapshot {
+                    status: if p.is_paused() { "Paused" } else { "Playing" },
+                    title,
+                    duration_us: (p.duration_secs() * 1e6) as i64,
+                    position_us: (p.position_secs() * 1e6) as i64,
+                    volume: if p.is_muted() { 0.0 } else { p.volume() as f64 },
+                    rate: p.speed() as f64,
+                    can_next: self.playlist.len() > 1,
+                    can_prev: self.playlist.len() > 1,
+                    can_seek: p.duration_secs() > 0.0,
+                }
+            } else {
+                PlaybackSnapshot::default()
+            };
+            self.platform.update_state(snap);
         }
 
         let hud_visible = self.player.is_none()
@@ -760,13 +926,10 @@ impl eframe::App for RustyMediaApp {
                         } else {
                             video_rect
                         };
-                        draw_subtitles(
-                            ui.painter(),
-                            sub_bounds,
-                            &cues,
-                            p.subtitle_font_scale,
-                            p.subtitle_bg_opacity,
-                        );
+                        let font_scale = p.subtitle_font_scale;
+                        let bg_opacity = p.subtitle_bg_opacity;
+                        draw_bitmap_subtitles(&ctx, ui.painter(), video_rect, &cues, &mut self.pgs_tex);
+                        draw_subtitles(ui.painter(), sub_bounds, &cues, font_scale, bg_opacity);
                     }
                 }
 
@@ -942,6 +1105,7 @@ impl RustyMediaApp {
         };
 
         let frame_arc = Arc::clone(frame);
+        let color = player.video_color();
         let gl_renderer = Arc::clone(&self.gl_renderer);
         let callback = egui::PaintCallback {
             rect: video_rect,
@@ -949,7 +1113,7 @@ impl RustyMediaApp {
                 let gl = painter.gl();
                 if let Ok(mut guard) = gl_renderer.lock() {
                     if let Some(ref mut renderer) = *guard {
-                        renderer.upload_if_needed(gl, &frame_arc, generation);
+                        renderer.upload_if_needed(gl, &frame_arc, color, generation);
                         renderer.paint(gl);
                     }
                 }
@@ -1527,6 +1691,21 @@ impl RustyMediaApp {
                     CornerRadius::same(2),
                     Color32::WHITE,
                 );
+
+                // Subtle chapter tick marks along the seek track
+                if dur > 0.0 && !p.chapters().is_empty() {
+                    for ch in p.chapters() {
+                        let cf = (ch.start_ns as f64 / 1e9 / dur).clamp(0.0, 1.0) as f32;
+                        if cf > 0.005 && cf < 0.995 {
+                            let tx = track_rect.min.x + track_rect.width() * cf;
+                            pnt.line_segment(
+                                [Pos2::new(tx, track_y - 4.0), Pos2::new(tx, track_y + 4.0)],
+                                Stroke::new(1.2, Color32::from_rgb(16, 16, 16)),
+                            );
+                        }
+                    }
+                }
+
                 let thumb_r = if scrub_resp.hovered() || self.scrubbing {
                     6.0
                 } else {
@@ -1534,11 +1713,16 @@ impl RustyMediaApp {
                 };
                 pnt.circle_filled(Pos2::new(fill_x, track_y), thumb_r, Color32::WHITE);
 
-                // Hover time hint
+                // Hover time + chapter hint
                 if let Some(hover) = scrub_resp.hover_pos() {
                     let hfrac = ((hover.x - track_rect.min.x) / track_rect.width().max(1.0))
                         .clamp(0.0, 1.0) as f64;
-                    let hint = format_time(hfrac * dur);
+                    let hsecs = hfrac * dur;
+                    let hint = if let Some((_, ch)) = p.chapter_at_secs(hsecs) {
+                        format!("{}  ·  {}", format_time(hsecs), truncate_str(&ch.title, 34))
+                    } else {
+                        format_time(hsecs)
+                    };
                     let galley = pnt.layout_no_wrap(hint, FontId::monospace(11.0), Color32::WHITE);
                     let hpad = Vec2::new(6.0, 3.0);
                     let hx = hover.x.clamp(
@@ -1930,10 +2114,18 @@ impl RustyMediaApp {
         }
     }
 
-    fn draw_info_popover(&self, ctx: &egui::Context, full_rect: Rect, top_h: f32) {
+    fn draw_info_popover(&mut self, ctx: &egui::Context, full_rect: Rect, top_h: f32) {
         let Some(ref p) = self.player else { return };
         let st = p.stats();
+        let dur = p.duration_secs();
+        let chapters: Vec<(i64, String)> = p
+            .chapters()
+            .iter()
+            .map(|c| (c.start_ns, c.title.clone()))
+            .collect();
+        let cur_ch_idx = p.chapter_at_secs(p.position_secs()).map(|(i, _)| i);
         let pos = Pos2::new(full_rect.min.x + 12.0, full_rect.min.y + top_h + 6.0);
+        let mut seek_chapter: Option<f64> = None;
 
         egui::Area::new(egui::Id::unique("info_popover"))
             .fixed_pos(pos)
@@ -1945,12 +2137,42 @@ impl RustyMediaApp {
                     .inner_margin(egui::Margin::same(12))
                     .show(ui, |ui| {
                         ui.monospace(format!("Resolution : {}×{}", st.width, st.height));
-                        ui.monospace(format!("Duration   : {}", format_time(p.duration_secs())));
+                        ui.monospace(format!("Duration   : {}", format_time(dur)));
                         ui.monospace(format!("FPS        : {:.1}", st.fps));
                         ui.monospace(format!("Dropped    : {}", st.dropped_frames));
                         ui.monospace(format!("A/V sync   : {:+.1} ms", st.av_drift_ms));
+                        if !chapters.is_empty() {
+                            ui.add_space(6.0);
+                            ui.separator();
+                            ui.label(egui::RichText::new("Chapters").size(11.5).color(FG_MUTED));
+                            egui::ScrollArea::vertical()
+                                .max_height(180.0)
+                                .show(ui, |ui| {
+                                    for (i, (start_ns, title)) in chapters.iter().enumerate() {
+                                        let s = *start_ns as f64 / 1e9;
+                                        let label = format!(
+                                            "{}  {}",
+                                            format_time(s),
+                                            truncate_str(title, 28)
+                                        );
+                                        if ui
+                                            .selectable_label(cur_ch_idx == Some(i), label)
+                                            .clicked()
+                                        {
+                                            seek_chapter = Some(s);
+                                        }
+                                    }
+                                });
+                        }
                     });
             });
+
+        if let Some(secs) = seek_chapter {
+            if let Some(ref mut p) = self.player {
+                p.seek_secs(secs);
+            }
+            self.popover = ActivePopover::None;
+        }
     }
 }
 
@@ -2290,6 +2512,51 @@ fn draw_toast(painter: &egui::Painter, rect: Rect, msg: &str) {
     painter.galley(bg.min + pad, galley, Color32::WHITE);
 }
 
+fn draw_bitmap_subtitles(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    video_rect: Rect,
+    cues: &[SubtitleCue],
+    tex_cache: &mut Option<(u64, egui::TextureHandle)>,
+) {
+    for cue in cues {
+        let Some(ref bmp) = cue.bitmap else {
+            continue;
+        };
+        if bmp.width == 0 || bmp.height == 0 || bmp.canvas_w == 0 || bmp.canvas_h == 0 {
+            continue;
+        }
+        let needs_upload = tex_cache
+            .as_ref()
+            .is_none_or(|(cached_id, _)| *cached_id != bmp.id);
+        if needs_upload {
+            let img = egui::ColorImage::from_rgba_unmultiplied(
+                [bmp.width as usize, bmp.height as usize],
+                &bmp.rgba,
+            );
+            let handle = ctx.load_texture(
+                format!("pgs_sub_{}", bmp.id),
+                img,
+                egui::TextureOptions::LINEAR,
+            );
+            *tex_cache = Some((bmp.id, handle));
+        }
+        if let Some((_, ref handle)) = *tex_cache {
+            let sx = video_rect.width() / bmp.canvas_w as f32;
+            let sy = video_rect.height() / bmp.canvas_h as f32;
+            let dst = Rect::from_min_size(
+                Pos2::new(
+                    video_rect.min.x + bmp.x as f32 * sx,
+                    video_rect.min.y + bmp.y as f32 * sy,
+                ),
+                Vec2::new(bmp.width as f32 * sx, bmp.height as f32 * sy),
+            );
+            let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+            painter.image(handle.id(), dst, uv, Color32::WHITE);
+        }
+    }
+}
+
 fn draw_subtitles(
     painter: &egui::Painter,
     video_rect: Rect,
@@ -2304,6 +2571,9 @@ fn draw_subtitles(
     let mut top_cursor_y = video_rect.min.y + (video_rect.height() * 0.055).max(22.0);
 
     for cue in cues {
+        if cue.lines.is_empty() {
+            continue;
+        }
         let mut job = egui::text::LayoutJob::default();
         job.wrap.max_width = max_text_width;
         job.halign = match cue.alignment {

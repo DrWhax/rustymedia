@@ -1,6 +1,6 @@
 use super::{
-    AudioCodec, AudioTrackInfo, ContainerFormat, Demuxer, MediaInfo, Packet, SubtitleCodec,
-    SubtitleTrackInfo, TrackKind, VideoCodec, VideoTrackInfo, read_exact_at,
+    AudioCodec, AudioTrackInfo, ChapterInfo, ColorInfo, ContainerFormat, Demuxer, MediaInfo,
+    Packet, SubtitleCodec, SubtitleTrackInfo, TrackKind, VideoCodec, VideoTrackInfo, read_exact_at,
 };
 use anyhow::{Context, Result, bail};
 use std::collections::{HashMap, HashSet};
@@ -35,6 +35,7 @@ struct TrackBuild {
     subtitle_codec: Option<SubtitleCodec>,
     width: u32,
     height: u32,
+    color: ColorInfo,
     sample_rate: u32,
     channels: u16,
     bits_per_sample: u16,
@@ -75,6 +76,7 @@ impl<R: Read + Seek + Send> Mp4Demuxer<R> {
         let mut movie_timescale: u32 = 1000;
         let mut movie_duration_units: u64 = 0;
         let mut title: Option<String> = None;
+        let mut chapters: Vec<ChapterInfo> = Vec::new();
         let mut tracks: Vec<TrackBuild> = Vec::new();
         let mut trex_map: HashMap<u32, TrexDefaults> = HashMap::new();
         let mut moof_positions: Vec<(u64, u64)> = Vec::new();
@@ -95,6 +97,7 @@ impl<R: Read + Seek + Send> Mp4Demuxer<R> {
                         &mut movie_timescale,
                         &mut movie_duration_units,
                         &mut title,
+                        &mut chapters,
                         &mut tracks,
                         &mut trex_map,
                     )?;
@@ -171,6 +174,7 @@ impl<R: Read + Seek + Send> Mp4Demuxer<R> {
                             height: if t.height > 0 { t.height } else { t.tkhd_height },
                             fps,
                             extradata: t.extradata.clone(),
+                            color: t.color,
                             language: t.language.clone(),
                             name: t.name.clone(),
                         });
@@ -252,6 +256,7 @@ impl<R: Read + Seek + Send> Mp4Demuxer<R> {
             None
         };
 
+        chapters.sort_by_key(|c| c.start_ns);
         let info = MediaInfo {
             container: ContainerFormat::Mp4,
             duration,
@@ -259,6 +264,7 @@ impl<R: Read + Seek + Send> Mp4Demuxer<R> {
             video_tracks,
             audio_tracks,
             subtitle_tracks,
+            chapters,
         };
 
         Ok(Self {
@@ -424,6 +430,7 @@ fn parse_moov<R: Read + Seek>(
     movie_timescale: &mut u32,
     movie_duration: &mut u64,
     title: &mut Option<String>,
+    chapters: &mut Vec<ChapterInfo>,
     tracks: &mut Vec<TrackBuild>,
     trex_map: &mut HashMap<u32, TrexDefaults>,
 ) -> Result<()> {
@@ -461,7 +468,7 @@ fn parse_moov<R: Read + Seek>(
                 parse_mvex(r, ds, be, trex_map)?;
             }
             b"udta" => {
-                let _ = parse_udta_title(r, ds, be, title);
+                let _ = parse_udta_meta(r, ds, be, title, chapters);
             }
             _ => {}
         }
@@ -473,11 +480,12 @@ fn parse_moov<R: Read + Seek>(
     Ok(())
 }
 
-fn parse_udta_title<R: Read + Seek>(
+fn parse_udta_meta<R: Read + Seek>(
     r: &mut R,
     start: u64,
     end: u64,
     title: &mut Option<String>,
+    chapters: &mut Vec<ChapterInfo>,
 ) -> Result<()> {
     let mut pos = start;
     while pos + 8 <= end {
@@ -486,9 +494,53 @@ fn parse_udta_title<R: Read + Seek>(
         };
         if &bt == b"meta" && ds + 4 < be {
             // FullBox: 4 bytes version/flags then children
-            let _ = parse_udta_title(r, ds + 4, be, title);
+            let _ = parse_udta_meta(r, ds + 4, be, title, chapters);
         } else if &bt == b"ilst" {
-            let _ = parse_udta_title(r, ds, be, title);
+            let _ = parse_udta_meta(r, ds, be, title, chapters);
+        } else if &bt == b"chpl" && ds + 5 <= be && chapters.is_empty() {
+            // Nero chapter list box
+            let raw = read_exact_at(r, ds, (be - ds) as usize)?;
+            if raw.len() >= 5 {
+                let version = raw[0];
+                let (mut off, count) = if version == 1 && raw.len() >= 9 {
+                    (9usize, raw[8] as usize)
+                } else {
+                    (5usize, raw[4] as usize)
+                };
+                for idx in 0..count {
+                    if off + 9 > raw.len() {
+                        break;
+                    }
+                    let start_100ns = u64::from_be_bytes([
+                        raw[off],
+                        raw[off + 1],
+                        raw[off + 2],
+                        raw[off + 3],
+                        raw[off + 4],
+                        raw[off + 5],
+                        raw[off + 6],
+                        raw[off + 7],
+                    ]);
+                    let str_len = raw[off + 8] as usize;
+                    off += 9;
+                    if off + str_len > raw.len() {
+                        break;
+                    }
+                    let name = String::from_utf8_lossy(&raw[off..off + str_len])
+                        .trim()
+                        .to_string();
+                    off += str_len;
+                    chapters.push(ChapterInfo {
+                        start_ns: start_100ns.saturating_mul(100) as i64,
+                        end_ns: None,
+                        title: if name.is_empty() {
+                            format!("Chapter {}", idx + 1)
+                        } else {
+                            name
+                        },
+                    });
+                }
+            }
         } else if &bt == b"\xa9nam" {
             let mut cpos = ds;
             while cpos + 8 <= be {
@@ -964,6 +1016,20 @@ fn parse_visual_sample_entry<R: Read + Seek>(
         };
         if &bt == config_box && cbe > cds {
             tb.extradata = read_exact_at(r, cds, (cbe - cds) as usize)?;
+        } else if &bt == b"colr" && cbe >= cds + 10 {
+            let raw = read_exact_at(r, cds, (cbe - cds) as usize)?;
+            if raw.len() >= 10 && (&raw[0..4] == b"nclx" || &raw[0..4] == b"nclc") {
+                let primaries = u16::from_be_bytes([raw[4], raw[5]]);
+                let transfer = u16::from_be_bytes([raw[6], raw[7]]);
+                let matrix = u16::from_be_bytes([raw[8], raw[9]]);
+                let full_range = raw.len() >= 11 && (raw[10] & 0x80) != 0;
+                let max_cll = tb.color.max_cll;
+                tb.color = ColorInfo::from_cicp(primaries, transfer, matrix, full_range);
+                tb.color.max_cll = max_cll;
+            }
+        } else if &bt == b"clli" && cbe >= cds + 4 {
+            let raw = read_exact_at(r, cds, 4)?;
+            tb.color.max_cll = u16::from_be_bytes([raw[0], raw[1]]);
         }
         if cbe <= pos {
             break;

@@ -5,6 +5,7 @@
 //! avoiding all CPU readback and `glTexSubImage2D` uploads. Falls back automatically to texture
 //! uploads for software decoders (WMV2/WMV3/VC-1/VP8-SW) or non-EGL platforms.
 
+use crate::demux::{ColorInfo, ColorMatrix, ColorPrimaries, ColorTransfer};
 use crate::video::{PixelFormat, VideoFrame};
 use eframe::glow::{self, HasContext};
 use std::sync::Arc;
@@ -40,8 +41,17 @@ uniform sampler2D u_tex_u;
 uniform sampler2D u_tex_v;
 // 0 = NV12, 1 = P010, 2 = I420
 uniform int u_format;
-// 0 = BT.601 (SD), 1 = BT.709 (HD+)
-uniform int u_bt709;
+// 0 = BT.601 (SD), 1 = BT.709 (HD+), 2 = BT.2020 (UHD/HDR)
+uniform int u_matrix;
+// 0 = Limited range, 1 = Full range
+uniform int u_full_range;
+// 0 = SDR, 1 = ST.2084 PQ (HDR10), 2 = HLG
+uniform int u_transfer;
+// 0 = BT.709/sRGB, 1 = Display P3, 2 = BT.2020
+uniform int u_primaries;
+// Peak content luminance in nits for HDR tone-mapping (e.g. 1000.0)
+uniform float u_hdr_peak;
+
 // Visible sub-rectangle inside coded surface (for cropped Y-tiled DMA-BUF surfaces)
 uniform vec2 u_uv_offset;
 uniform vec2 u_uv_scale;
@@ -49,6 +59,35 @@ uniform vec2 u_uv_min_y;
 uniform vec2 u_uv_max_y;
 uniform vec2 u_uv_min_c;
 uniform vec2 u_uv_max_c;
+
+vec3 pq_eotf(vec3 x) {
+    const float m1 = 2610.0 / 16384.0;
+    const float m2 = 2523.0 / 32.0;
+    const float c1 = 3424.0 / 4096.0;
+    const float c2 = 2413.0 / 128.0;
+    const float c3 = 2392.0 / 128.0;
+    vec3 np = pow(clamp(x, 0.0, 1.0), vec3(1.0 / m2));
+    vec3 num = max(np - c1, 0.0);
+    vec3 den = max(c2 - c3 * np, 1e-6);
+    // Normalize so 203 nits SDR reference white = 1.0
+    return pow(num / den, vec3(1.0 / m1)) * (10000.0 / 203.0);
+}
+
+vec3 hlg_eotf(vec3 x) {
+    vec3 v = clamp(x, 0.0, 1.0);
+    vec3 low = (v * v) / 3.0;
+    vec3 high = (exp((v - 0.55991073) / 0.17883277) + 0.28466892) / 12.0;
+    vec3 lin = mix(low, high, step(vec3(0.5), v));
+    float ys = max(dot(lin, vec3(0.2627, 0.6780, 0.0593)), 1e-6);
+    return lin * pow(ys, 0.2) * (1000.0 / 203.0);
+}
+
+vec3 linear_to_srgb(vec3 c) {
+    c = clamp(c, 0.0, 1.0);
+    vec3 lo = c * 12.92;
+    vec3 hi = 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055;
+    return mix(lo, hi, step(vec3(0.0031308), c));
+}
 
 void main() {
     vec2 base_uv = u_uv_offset + v_uv * u_uv_scale;
@@ -70,25 +109,69 @@ void main() {
         v_raw = texture(u_tex_v, uv_c).r;
     }
 
-    // Limited-range YCbCr -> RGB (BT.709 for HD+, BT.601 for SD)
-    float y = (y_raw - 16.0 / 255.0) * (255.0 / 219.0);
-    float u = (u_raw - 128.0 / 255.0) * (255.0 / 224.0);
-    float v = (v_raw - 128.0 / 255.0) * (255.0 / 224.0);
-
-    float r;
-    float g;
-    float b;
-    if (u_bt709 == 1) {
-        r = y + 1.5748 * v;
-        g = y - 0.187324 * u - 0.468124 * v;
-        b = y + 1.8556 * u;
+    float y;
+    float u;
+    float v;
+    if (u_full_range == 1) {
+        y = y_raw;
+        u = u_raw - 128.0 / 255.0;
+        v = v_raw - 128.0 / 255.0;
     } else {
-        r = y + 1.402 * v;
-        g = y - 0.344136 * u - 0.714136 * v;
-        b = y + 1.772 * u;
+        y = (y_raw - 16.0 / 255.0) * (255.0 / 219.0);
+        u = (u_raw - 128.0 / 255.0) * (255.0 / 224.0);
+        v = (v_raw - 128.0 / 255.0) * (255.0 / 224.0);
     }
 
-    frag_color = vec4(clamp(vec3(r, g, b), 0.0, 1.0), 1.0);
+    vec3 rgb;
+    if (u_matrix == 2) {
+        // BT.2020 NCL
+        rgb.r = y + 1.4746 * v;
+        rgb.g = y - 0.164553 * u - 0.571353 * v;
+        rgb.b = y + 1.8814 * u;
+    } else if (u_matrix == 1) {
+        // BT.709
+        rgb.r = y + 1.5748 * v;
+        rgb.g = y - 0.187324 * u - 0.468124 * v;
+        rgb.b = y + 1.8556 * u;
+    } else {
+        // BT.601
+        rgb.r = y + 1.402 * v;
+        rgb.g = y - 0.344136 * u - 0.714136 * v;
+        rgb.b = y + 1.772 * u;
+    }
+
+    if (u_transfer != 0) {
+        vec3 lin = (u_transfer == 1) ? pq_eotf(rgb) : hlg_eotf(rgb);
+
+        // Gamut conversion to linear BT.709
+        if (u_primaries == 2) {
+            const mat3 bt2020_to_709 = mat3(
+                 1.6604910, -0.1245505, -0.0181508,
+                -0.5876411,  1.1328999, -0.1005789,
+                -0.0728499, -0.0083494,  1.1187297
+            );
+            lin = bt2020_to_709 * lin;
+        } else if (u_primaries == 1) {
+            const mat3 p3_to_709 = mat3(
+                 1.2249401, -0.0420569, -0.0196376,
+                -0.2249401,  1.0420569, -0.0786361,
+                 0.0000000,  0.0000000,  1.0982737
+            );
+            lin = p3_to_709 * lin;
+        }
+        lin = max(lin, vec3(0.0));
+
+        // Luminance-preserving extended Reinhard HDR -> SDR tone-mapping
+        float lum = max(dot(lin, vec3(0.2126, 0.7152, 0.0722)), 1e-6);
+        float w_peak = max(u_hdr_peak / 203.0, 2.0);
+        float lum_out = lum * (1.0 + lum / (w_peak * w_peak)) / (1.0 + lum);
+        lin *= (lum_out / lum);
+        rgb = linear_to_srgb(lin);
+    } else {
+        rgb = clamp(rgb, 0.0, 1.0);
+    }
+
+    frag_color = vec4(rgb, 1.0);
 }
 "#;
 
@@ -313,7 +396,11 @@ pub struct VideoGlRenderer {
     u_tex_u: Option<glow::UniformLocation>,
     u_tex_v: Option<glow::UniformLocation>,
     u_format: Option<glow::UniformLocation>,
-    u_bt709: Option<glow::UniformLocation>,
+    u_matrix: Option<glow::UniformLocation>,
+    u_full_range: Option<glow::UniformLocation>,
+    u_transfer: Option<glow::UniformLocation>,
+    u_primaries: Option<glow::UniformLocation>,
+    u_hdr_peak: Option<glow::UniformLocation>,
     u_uv_offset: Option<glow::UniformLocation>,
     u_uv_scale: Option<glow::UniformLocation>,
     u_uv_min_y: Option<glow::UniformLocation>,
@@ -333,6 +420,7 @@ pub struct VideoGlRenderer {
     alloc_h: u32,
     alloc_fmt: Option<PixelFormat>,
     frame_h: u32,
+    color: ColorInfo,
     has_frame: bool,
 
     #[cfg(target_os = "linux")]
@@ -379,7 +467,11 @@ impl VideoGlRenderer {
             let u_tex_u = gl.get_uniform_location(program, "u_tex_u");
             let u_tex_v = gl.get_uniform_location(program, "u_tex_v");
             let u_format = gl.get_uniform_location(program, "u_format");
-            let u_bt709 = gl.get_uniform_location(program, "u_bt709");
+            let u_matrix = gl.get_uniform_location(program, "u_matrix");
+            let u_full_range = gl.get_uniform_location(program, "u_full_range");
+            let u_transfer = gl.get_uniform_location(program, "u_transfer");
+            let u_primaries = gl.get_uniform_location(program, "u_primaries");
+            let u_hdr_peak = gl.get_uniform_location(program, "u_hdr_peak");
             let u_uv_offset = gl.get_uniform_location(program, "u_uv_offset");
             let u_uv_scale = gl.get_uniform_location(program, "u_uv_scale");
             let u_uv_min_y = gl.get_uniform_location(program, "u_uv_min_y");
@@ -414,7 +506,11 @@ impl VideoGlRenderer {
                 u_tex_u,
                 u_tex_v,
                 u_format,
-                u_bt709,
+                u_matrix,
+                u_full_range,
+                u_transfer,
+                u_primaries,
+                u_hdr_peak,
                 u_uv_offset,
                 u_uv_scale,
                 u_uv_min_y,
@@ -432,6 +528,7 @@ impl VideoGlRenderer {
                 alloc_h: 0,
                 alloc_fmt: None,
                 frame_h: 0,
+                color: ColorInfo::default(),
                 has_frame: false,
                 #[cfg(target_os = "linux")]
                 egl,
@@ -670,7 +767,14 @@ impl VideoGlRenderer {
         true
     }
 
-    pub fn upload_if_needed(&mut self, gl: &glow::Context, frame: &Arc<VideoFrame>, generation: u64) {
+    pub fn upload_if_needed(
+        &mut self,
+        gl: &glow::Context,
+        frame: &Arc<VideoFrame>,
+        color: ColorInfo,
+        generation: u64,
+    ) {
+        self.color = color;
         if self.has_frame && self.last_generation == generation {
             return;
         }
@@ -835,8 +939,47 @@ impl VideoGlRenderer {
         unsafe {
             gl.use_program(Some(self.program));
             gl.uniform_1_i32(self.u_format.as_ref(), fmt_id);
-            let bt709 = if self.frame_h >= 720 { 1 } else { 0 };
-            gl.uniform_1_i32(self.u_bt709.as_ref(), bt709);
+            let matrix_id = match self.color.matrix {
+                ColorMatrix::Bt2020 => 2,
+                ColorMatrix::Bt709 => 1,
+                ColorMatrix::Bt601 => 0,
+                ColorMatrix::Auto => {
+                    if self.color.is_hdr() {
+                        2
+                    } else if self.frame_h >= 720 {
+                        1
+                    } else {
+                        0
+                    }
+                }
+            };
+            let transfer_id = match self.color.transfer {
+                ColorTransfer::Sdr => 0,
+                ColorTransfer::Pq => 1,
+                ColorTransfer::Hlg => 2,
+            };
+            let primaries_id = match self.color.primaries {
+                ColorPrimaries::Bt2020 => 2,
+                ColorPrimaries::DisplayP3 => 1,
+                ColorPrimaries::Bt709 => 0,
+                ColorPrimaries::Auto => {
+                    if self.color.is_hdr() {
+                        2
+                    } else {
+                        0
+                    }
+                }
+            };
+            let peak_nits = if self.color.max_cll >= 300 {
+                self.color.max_cll as f32
+            } else {
+                1000.0
+            };
+            gl.uniform_1_i32(self.u_matrix.as_ref(), matrix_id);
+            gl.uniform_1_i32(self.u_full_range.as_ref(), i32::from(self.color.full_range));
+            gl.uniform_1_i32(self.u_transfer.as_ref(), transfer_id);
+            gl.uniform_1_i32(self.u_primaries.as_ref(), primaries_id);
+            gl.uniform_1_f32(self.u_hdr_peak.as_ref(), peak_nits);
             gl.uniform_2_f32(self.u_uv_offset.as_ref(), self.uv_offset[0], self.uv_offset[1]);
             gl.uniform_2_f32(self.u_uv_scale.as_ref(), self.uv_scale[0], self.uv_scale[1]);
             gl.uniform_2_f32(self.u_uv_min_y.as_ref(), self.uv_min_y[0], self.uv_min_y[1]);

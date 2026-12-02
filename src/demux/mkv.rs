@@ -3,8 +3,8 @@
 //! header-stripping support, and embedded subtitle extraction.
 
 use super::{
-    AudioCodec, AudioTrackInfo, ContainerFormat, Demuxer, MediaInfo, Packet, SubtitleCodec,
-    SubtitleTrackInfo, TrackKind, VideoCodec, VideoTrackInfo,
+    AudioCodec, AudioTrackInfo, ChapterInfo, ColorInfo, ContainerFormat, Demuxer, MediaInfo,
+    Packet, SubtitleCodec, SubtitleTrackInfo, TrackKind, VideoCodec, VideoTrackInfo,
 };
 use anyhow::{Result, bail};
 use std::collections::{HashMap, VecDeque};
@@ -40,6 +40,20 @@ const ID_CODEC_PRIVATE: u32 = 0x63A2;
 const ID_VIDEO: u32 = 0xE0;
 const ID_PIXEL_WIDTH: u32 = 0xB0;
 const ID_PIXEL_HEIGHT: u32 = 0xBA;
+const ID_COLOUR: u32 = 0x55B0;
+const ID_MATRIX_COEFFS: u32 = 0x55B1;
+const ID_COLOUR_RANGE: u32 = 0x55B9;
+const ID_TRANSFER_CHARS: u32 = 0x55BA;
+const ID_PRIMARIES: u32 = 0x55BB;
+const ID_MAX_CLL: u32 = 0x55BC;
+
+const ID_CHAPTERS: u32 = 0x1043A770;
+const ID_EDITION_ENTRY: u32 = 0x45B9;
+const ID_CHAPTER_ATOM: u32 = 0xB6;
+const ID_CHAPTER_TIME_START: u32 = 0x91;
+const ID_CHAPTER_TIME_END: u32 = 0x92;
+const ID_CHAPTER_DISPLAY: u32 = 0x80;
+const ID_CHAP_STRING: u32 = 0x85;
 const ID_AUDIO: u32 = 0xE1;
 const ID_SAMPLING_FREQ: u32 = 0xB5;
 const ID_OUT_SAMPLING_FREQ: u32 = 0x78B5;
@@ -86,6 +100,7 @@ struct ParsedTrack {
     codec_private: Vec<u8>,
     pixel_width: u32,
     pixel_height: u32,
+    color: ColorInfo,
     sampling_freq: f64,
     out_sampling_freq: Option<f64>,
     channels: u16,
@@ -180,11 +195,13 @@ impl<R: Read + Seek + Send> MkvDemuxer<R> {
         let mut title: Option<String> = None;
         let mut parsed_tracks: Vec<ParsedTrack> = Vec::new();
         let mut raw_cues: Vec<(u64, u32, u64)> = Vec::new();
+        let mut chapters: Vec<ChapterInfo> = Vec::new();
         let mut seek_targets: Vec<(u32, u64)> = Vec::new();
         let mut first_cluster_offset: Option<u64> = None;
         let mut saw_info = false;
         let mut saw_tracks = false;
         let mut saw_cues = false;
+        let mut saw_chapters = false;
 
         let mut pos = segment_data_start;
         while pos < segment_end {
@@ -222,6 +239,10 @@ impl<R: Read + Seek + Send> MkvDemuxer<R> {
                     parse_cues(&mut reader, ds, end, segment_data_start, &mut raw_cues)?;
                     saw_cues = true;
                 }
+                ID_CHAPTERS => {
+                    let _ = parse_chapters(&mut reader, ds, end, &mut chapters);
+                    saw_chapters = true;
+                }
                 _ => {}
             }
             if end <= pos {
@@ -244,6 +265,7 @@ impl<R: Read + Seek + Send> MkvDemuxer<R> {
                 ID_INFO => !saw_info,
                 ID_TRACKS => !saw_tracks,
                 ID_CUES => !saw_cues,
+                ID_CHAPTERS => !saw_chapters,
                 _ => false,
             };
             if !need {
@@ -292,6 +314,11 @@ impl<R: Read + Seek + Send> MkvDemuxer<R> {
                         saw_cues = true;
                     }
                 }
+                ID_CHAPTERS if !saw_chapters => {
+                    if parse_chapters(&mut reader, ds, end, &mut chapters).is_ok() {
+                        saw_chapters = true;
+                    }
+                }
                 _ => {}
             }
         }
@@ -336,6 +363,7 @@ impl<R: Read + Seek + Send> MkvDemuxer<R> {
                         height: pt.pixel_height,
                         fps,
                         extradata,
+                        color: pt.color,
                         language,
                         name: pt.name,
                     });
@@ -393,6 +421,7 @@ impl<R: Read + Seek + Send> MkvDemuxer<R> {
             Duration::from_nanos(ns)
         });
 
+        chapters.sort_by_key(|c| c.start_ns);
         let info = MediaInfo {
             container,
             duration,
@@ -400,6 +429,7 @@ impl<R: Read + Seek + Send> MkvDemuxer<R> {
             video_tracks,
             audio_tracks,
             subtitle_tracks,
+            chapters,
         };
 
         reader.seek(SeekFrom::Start(first_cluster_offset))?;
@@ -1183,6 +1213,7 @@ fn parse_video_elem<R: Read + Seek>(
         match id {
             ID_PIXEL_WIDTH => pt.pixel_width = read_uint(r, ds, eend)? as u32,
             ID_PIXEL_HEIGHT => pt.pixel_height = read_uint(r, ds, eend)? as u32,
+            ID_COLOUR => parse_colour_elem(r, ds, eend, pt)?,
             _ => {}
         }
         if eend <= pos {
@@ -1448,11 +1479,159 @@ fn map_mkv_audio_codec(
     }
 }
 
+fn parse_colour_elem<R: Read + Seek>(
+    r: &mut R,
+    start: u64,
+    end: u64,
+    pt: &mut ParsedTrack,
+) -> Result<()> {
+    let mut matrix = 2u16;
+    let mut transfer = 2u16;
+    let mut primaries = 2u16;
+    let mut full_range = false;
+    let mut max_cll = 0u16;
+
+    let mut pos = start;
+    while pos < end {
+        r.seek(SeekFrom::Start(pos))?;
+        let Some((id, size, ds)) = read_element_header(r, end)? else {
+            break;
+        };
+        let eend = size.map(|s| (ds + s).min(end)).unwrap_or(end);
+        match id {
+            ID_MATRIX_COEFFS => matrix = read_uint(r, ds, eend)? as u16,
+            ID_COLOUR_RANGE => full_range = read_uint(r, ds, eend)? == 2,
+            ID_TRANSFER_CHARS => transfer = read_uint(r, ds, eend)? as u16,
+            ID_PRIMARIES => primaries = read_uint(r, ds, eend)? as u16,
+            ID_MAX_CLL => max_cll = read_uint(r, ds, eend)?.min(10000) as u16,
+            _ => {}
+        }
+        if eend <= pos {
+            break;
+        }
+        pos = eend;
+    }
+    let mut c = ColorInfo::from_cicp(primaries, transfer, matrix, full_range);
+    c.max_cll = max_cll;
+    pt.color = c;
+    Ok(())
+}
+
+fn parse_chapters<R: Read + Seek>(
+    r: &mut R,
+    start: u64,
+    end: u64,
+    out: &mut Vec<ChapterInfo>,
+) -> Result<()> {
+    let mut pos = start;
+    while pos < end {
+        r.seek(SeekFrom::Start(pos))?;
+        let Some((id, size, ds)) = read_element_header(r, end)? else {
+            break;
+        };
+        let eend = size.map(|s| (ds + s).min(end)).unwrap_or(end);
+        if id == ID_EDITION_ENTRY {
+            // Only parse the first edition so duplicate editions don't double chapters
+            if out.is_empty() {
+                parse_edition_entry(r, ds, eend, out)?;
+            }
+        }
+        if eend <= pos {
+            break;
+        }
+        pos = eend;
+    }
+    Ok(())
+}
+
+fn parse_edition_entry<R: Read + Seek>(
+    r: &mut R,
+    start: u64,
+    end: u64,
+    out: &mut Vec<ChapterInfo>,
+) -> Result<()> {
+    let mut pos = start;
+    while pos < end {
+        r.seek(SeekFrom::Start(pos))?;
+        let Some((id, size, ds)) = read_element_header(r, end)? else {
+            break;
+        };
+        let eend = size.map(|s| (ds + s).min(end)).unwrap_or(end);
+        if id == ID_CHAPTER_ATOM {
+            parse_chapter_atom(r, ds, eend, out)?;
+        }
+        if eend <= pos {
+            break;
+        }
+        pos = eend;
+    }
+    Ok(())
+}
+
+fn parse_chapter_atom<R: Read + Seek>(
+    r: &mut R,
+    start: u64,
+    end: u64,
+    out: &mut Vec<ChapterInfo>,
+) -> Result<()> {
+    let mut start_ns: Option<i64> = None;
+    let mut end_ns: Option<i64> = None;
+    let mut title: Option<String> = None;
+
+    let mut pos = start;
+    while pos < end {
+        r.seek(SeekFrom::Start(pos))?;
+        let Some((id, size, ds)) = read_element_header(r, end)? else {
+            break;
+        };
+        let eend = size.map(|s| (ds + s).min(end)).unwrap_or(end);
+        match id {
+            ID_CHAPTER_TIME_START => start_ns = Some(read_uint(r, ds, eend)? as i64),
+            ID_CHAPTER_TIME_END => end_ns = Some(read_uint(r, ds, eend)? as i64),
+            ID_CHAPTER_DISPLAY => {
+                let mut dpos = ds;
+                while dpos < eend {
+                    r.seek(SeekFrom::Start(dpos))?;
+                    let Some((did, dsize, dds)) = read_element_header(r, eend)? else {
+                        break;
+                    };
+                    let dend = dsize.map(|s| (dds + s).min(eend)).unwrap_or(eend);
+                    if did == ID_CHAP_STRING && title.is_none() {
+                        let s = read_string(r, dds, dend)?;
+                        if !s.is_empty() {
+                            title = Some(s);
+                        }
+                    }
+                    if dend <= dpos {
+                        break;
+                    }
+                    dpos = dend;
+                }
+            }
+            _ => {}
+        }
+        if eend <= pos {
+            break;
+        }
+        pos = eend;
+    }
+    if let Some(s) = start_ns {
+        let idx = out.len() + 1;
+        out.push(ChapterInfo {
+            start_ns: s,
+            end_ns,
+            title: title.unwrap_or_else(|| format!("Chapter {idx}")),
+        });
+    }
+    Ok(())
+}
+
 fn map_mkv_subtitle_codec(codec_id: &str) -> Option<SubtitleCodec> {
     match codec_id {
         "S_TEXT/UTF8" => Some(SubtitleCodec::SubRip),
         "S_TEXT/ASS" | "S_TEXT/SSA" => Some(SubtitleCodec::Ass),
         "S_TEXT/WEBVTT" => Some(SubtitleCodec::WebVtt),
+        "S_HDMV/PGS" => Some(SubtitleCodec::Pgs),
         _ => None,
     }
 }

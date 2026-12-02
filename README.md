@@ -7,8 +7,9 @@ A Linux video player written in pure Rust, with hardware video decoding provided
 - **Containers:** MP4 / M4V / MOV, MKV, WebM, WMV / ASF
 - **Video:** H.264, H.265 / HEVC (8-bit & 10-bit), VP8, VP9 (8-bit & 10-bit), AV1, WMV2, WMV3, VC-1
 - **Audio:** AAC, AC-3, E-AC-3 (DDP 5.1), Opus, Vorbis, MP1 / MP2 / MP3, FLAC, ALAC, PCM, ADPCM, WMA v1 / v2
-- **Subtitles:** SRT, WebVTT, ASS / SSA, MP4 `tx3g` / `wvtt` (embedded and external)
+- **Subtitles:** SRT, WebVTT, ASS / SSA, Blu-ray PGS (`S_HDMV/PGS` / `.sup`), MP4 `tx3g` / `wvtt` (embedded and external)
 - **Playlists:** M3U / M3U8, folders, multi-file queue
+- **Playback:** Zero-copy DMA-BUF, HDR10 / HLG → SDR tone-mapping, MKV / MP4 chapters, MPRIS2, idle inhibit, persistent resume
 
 ## Install
 
@@ -38,7 +39,7 @@ rustymedia --probe video.mkv                # inspect tracks without opening GUI
 | Key | Action |
 |---|---|
 | `Space` / Click | Play / Pause |
-| `Left` / `Right` | Seek `-5s` / `+5s` (`Shift` for `±30s`) |
+| `Left` / `Right` | Seek `-5s` / `+5s` (`Shift` `±30s`, `Ctrl` prev/next chapter) |
 | `.` | Step forward 1 frame (paused) |
 | `Up` / `Down` / Scroll | Volume `+5%` / `-5%` |
 | `M` | Mute |

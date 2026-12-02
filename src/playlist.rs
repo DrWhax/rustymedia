@@ -28,7 +28,7 @@ pub fn is_subtitle_file(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())
-        .is_some_and(|ext| matches!(ext.as_str(), "srt" | "vtt" | "ass" | "ssa"))
+        .is_some_and(|ext| matches!(ext.as_str(), "srt" | "vtt" | "ass" | "ssa" | "sup"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

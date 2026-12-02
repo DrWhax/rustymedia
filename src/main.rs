@@ -1,6 +1,8 @@
 mod audio;
+mod config;
 mod demux;
 mod gui;
+mod platform;
 mod player;
 mod playlist;
 mod subtitles;
@@ -123,13 +125,15 @@ fn run_probe(path: &Path) -> Result<()> {
     }
     println!("Video tracks ({}):", info.video_tracks.len());
     for v in &info.video_tracks {
+        let hdr = if v.color.is_hdr() { " HDR" } else { "" };
         println!(
-            "  [id={}] {} {}x{} fps={:?} extradata={}B",
+            "  [id={}] {} {}x{} fps={:?}{} extradata={}B",
             v.id,
             v.codec,
             v.width,
             v.height,
             v.fps.map(|f| (f * 100.0).round() / 100.0),
+            hdr,
             v.extradata.len()
         );
     }
@@ -155,6 +159,12 @@ fn run_probe(path: &Path) -> Result<()> {
             s.name,
             s.extradata.len()
         );
+    }
+    if !info.chapters.is_empty() {
+        println!("Chapters ({}):", info.chapters.len());
+        for (i, ch) in info.chapters.iter().enumerate() {
+            println!("  [{:>2}] {:>8.2}s  {}", i + 1, ch.start_ns as f64 / 1e9, ch.title);
+        }
     }
     Ok(())
 }
