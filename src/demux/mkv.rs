@@ -7,7 +7,7 @@ use super::{
     Packet, SubtitleCodec, SubtitleTrackInfo, TrackKind, VideoCodec, VideoTrackInfo,
 };
 use anyhow::{Result, bail};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Seek, SeekFrom};
 use std::time::Duration;
 
@@ -106,6 +106,7 @@ struct ParsedTrack {
     channels: u16,
     bit_depth: u16,
     header_strip: Option<Vec<u8>>,
+    zlib_compressed: bool,
 }
 
 pub struct MkvDemuxer<R: Read + Seek + Send> {
@@ -118,6 +119,7 @@ pub struct MkvDemuxer<R: Read + Seek + Send> {
     track_kinds: HashMap<u32, TrackKind>,
     track_default_dur_ns: HashMap<u32, u64>,
     header_strip: HashMap<u32, Vec<u8>>,
+    zlib_tracks: HashSet<u32>,
     cues: Vec<CueEntry>,
 
     // Current streaming cluster state
@@ -331,11 +333,12 @@ impl<R: Read + Seek + Send> MkvDemuxer<R> {
         let mut track_kinds = HashMap::new();
         let mut track_default_dur_ns = HashMap::new();
         let mut header_strip = HashMap::new();
+        let mut zlib_tracks = HashSet::new();
         let mut video_tracks = Vec::new();
         let mut audio_tracks = Vec::new();
         let mut subtitle_tracks = Vec::new();
 
-        for pt in parsed_tracks {
+        for mut pt in parsed_tracks {
             if let Some(d) = pt.default_duration {
                 if d > 0 {
                     track_default_dur_ns.insert(pt.number, d);
@@ -343,6 +346,9 @@ impl<R: Read + Seek + Send> MkvDemuxer<R> {
             }
             if let Some(strip) = pt.header_strip {
                 header_strip.insert(pt.number, strip);
+            }
+            if pt.zlib_compressed {
+                zlib_tracks.insert(pt.number);
             }
             let language = pt.language_bcp47.or(pt.language);
             match pt.track_type {
@@ -355,6 +361,9 @@ impl<R: Read + Seek + Send> MkvDemuxer<R> {
                         }
                     });
                     let (codec, extradata) = map_mkv_video_codec(&pt.codec_id, &pt.codec_private);
+                    if let Some(vui) = crate::video::bitstream::parse_sps_color_info(codec.clone(), &extradata) {
+                        pt.color.merge_fallback(vui);
+                    }
                     track_kinds.insert(pt.number, TrackKind::Video);
                     video_tracks.push(VideoTrackInfo {
                         id: pt.number,
@@ -364,6 +373,7 @@ impl<R: Read + Seek + Send> MkvDemuxer<R> {
                         fps,
                         extradata,
                         color: pt.color,
+                        rotation_deg: 0,
                         language,
                         name: pt.name,
                     });
@@ -444,6 +454,7 @@ impl<R: Read + Seek + Send> MkvDemuxer<R> {
             track_kinds,
             track_default_dur_ns,
             header_strip,
+            zlib_tracks,
             cues,
             cluster_end: first_cluster_offset,
             cluster_unknown_size: false,
@@ -624,6 +635,9 @@ impl<R: Read + Seek + Send> MkvDemuxer<R> {
                 v.extend_from_slice(prefix);
                 v.extend_from_slice(slice);
                 v
+            } else if self.zlib_tracks.contains(&track_id) {
+                miniz_oxide::inflate::decompress_to_vec_zlib(slice)
+                    .unwrap_or_else(|_| slice.to_vec())
             } else {
                 slice.to_vec()
             };
@@ -1295,6 +1309,8 @@ fn parse_content_encodings<R: Read + Seek>(
                     }
                     if algo == 3 {
                         pt.header_strip = settings;
+                    } else if algo == 0 {
+                        pt.zlib_compressed = true;
                     }
                 }
                 if cend <= cpos {
@@ -1632,6 +1648,7 @@ fn map_mkv_subtitle_codec(codec_id: &str) -> Option<SubtitleCodec> {
         "S_TEXT/ASS" | "S_TEXT/SSA" => Some(SubtitleCodec::Ass),
         "S_TEXT/WEBVTT" => Some(SubtitleCodec::WebVtt),
         "S_HDMV/PGS" => Some(SubtitleCodec::Pgs),
+        "S_VOBSUB" | "S_VOBSUB/ZLIB" => Some(SubtitleCodec::VobSub),
         _ => None,
     }
 }

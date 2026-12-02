@@ -15,6 +15,8 @@ pub enum PlatformCmd {
     SeekOffsetSecs(f64),
     SetPositionSecs(f64),
     SetVolume(f32),
+    OpenFiles(Vec<std::path::PathBuf>),
+    EnqueueFiles(Vec<std::path::PathBuf>),
     Quit,
 }
 
@@ -48,7 +50,12 @@ impl Default for PlaybackSnapshot {
 }
 
 #[cfg(target_os = "linux")]
-pub use linux_dbus::PlatformBridge;
+pub use linux_dbus::{PlatformBridge, try_send_to_running_instance};
+
+#[cfg(not(target_os = "linux"))]
+pub fn try_send_to_running_instance(_files: &[std::path::PathBuf], _enqueue: bool) -> bool {
+    false
+}
 
 #[cfg(not(target_os = "linux"))]
 pub struct PlatformBridge;
@@ -67,8 +74,9 @@ impl PlatformBridge {
 #[cfg(target_os = "linux")]
 mod linux_dbus {
     use super::{PlatformCmd, PlaybackSnapshot};
-    use std::io::{ErrorKind, Read, Write};
-    use std::os::unix::net::UnixStream;
+    use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::sync::{Arc, Mutex};
@@ -143,6 +151,41 @@ mod linux_dbus {
         shutdown: Arc<AtomicBool>,
         last_sent: PlaybackSnapshot,
         worker: Option<JoinHandle<()>>,
+        ipc_worker: Option<JoinHandle<()>>,
+        owned_socket: Option<PathBuf>,
+    }
+
+    fn ipc_socket_path() -> PathBuf {
+        if let Ok(rt) = std::env::var("XDG_RUNTIME_DIR") {
+            if !rt.trim().is_empty() {
+                return PathBuf::from(rt).join("rustymedia.sock");
+            }
+        }
+        let uid = read_effective_uid().unwrap_or(1000);
+        PathBuf::from(format!("/tmp/rustymedia-{uid}.sock"))
+    }
+
+    /// Sends files to an already-running `rustymedia` instance over its Unix socket.
+    /// Returns `true` if a running instance accepted the request.
+    pub fn try_send_to_running_instance(files: &[PathBuf], enqueue: bool) -> bool {
+        if files.is_empty() {
+            return false;
+        }
+        let sock = ipc_socket_path();
+        let Ok(mut stream) = UnixStream::connect(&sock) else {
+            return false;
+        };
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+        let verb = if enqueue { "ENQUEUE" } else { "OPEN" };
+        for p in files {
+            let abs = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+            let line = format!("{verb}\t{}\n", abs.to_string_lossy());
+            if stream.write_all(line.as_bytes()).is_err() {
+                return false;
+            }
+        }
+        let _ = stream.flush();
+        true
     }
 
     impl PlatformBridge {
@@ -156,15 +199,38 @@ mod linux_dbus {
             let w_dirty = Arc::clone(&state_dirty);
             let w_shut = Arc::clone(&shutdown);
             let wake_fn: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
+            let w_wake_dbus = Arc::clone(&wake_fn);
+            let w_tx_dbus = cmd_tx.clone();
 
             let worker = thread::Builder::new()
                 .name("rustymedia-dbus".into())
                 .spawn(move || {
-                    if let Err(e) = run_dbus_loop(cmd_tx, w_state, w_dirty, w_shut, wake_fn) {
+                    if let Err(e) =
+                        run_dbus_loop(w_tx_dbus, w_state, w_dirty, w_shut, w_wake_dbus)
+                    {
                         log::debug!("Session D-Bus integration inactive: {e}");
                     }
                 })
                 .ok();
+
+            // Single-instance Unix socket listener
+            let sock_path = ipc_socket_path();
+            let mut owned_socket = None;
+            let mut ipc_worker = None;
+            let active_other = UnixStream::connect(&sock_path).is_ok();
+            if !active_other {
+                let _ = std::fs::remove_file(&sock_path);
+                if let Ok(listener) = UnixListener::bind(&sock_path) {
+                    let _ = listener.set_nonblocking(true);
+                    owned_socket = Some(sock_path);
+                    let ipc_shut = Arc::clone(&shutdown);
+                    let ipc_wake = Arc::clone(&wake_fn);
+                    ipc_worker = thread::Builder::new()
+                        .name("rustymedia-ipc".into())
+                        .spawn(move || run_ipc_listener(listener, cmd_tx, ipc_shut, ipc_wake))
+                        .ok();
+                }
+            }
 
             Self {
                 cmd_rx,
@@ -173,6 +239,8 @@ mod linux_dbus {
                 shutdown,
                 last_sent: PlaybackSnapshot::default(),
                 worker,
+                ipc_worker,
+                owned_socket,
             }
         }
 
@@ -208,6 +276,52 @@ mod linux_dbus {
             self.shutdown.store(true, Ordering::Relaxed);
             if let Some(h) = self.worker.take() {
                 let _ = h.join();
+            }
+            if let Some(h) = self.ipc_worker.take() {
+                let _ = h.join();
+            }
+            if let Some(p) = self.owned_socket.take() {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+
+    fn run_ipc_listener(
+        listener: UnixListener,
+        cmd_tx: Sender<PlatformCmd>,
+        shutdown: Arc<AtomicBool>,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) {
+        while !shutdown.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                    let mut open_paths = Vec::new();
+                    let mut enqueue_paths = Vec::new();
+                    for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                        if let Some(rest) = line.strip_prefix("OPEN\t") {
+                            if !rest.is_empty() {
+                                open_paths.push(PathBuf::from(rest));
+                            }
+                        } else if let Some(rest) = line.strip_prefix("ENQUEUE\t") {
+                            if !rest.is_empty() {
+                                enqueue_paths.push(PathBuf::from(rest));
+                            }
+                        }
+                    }
+                    if !open_paths.is_empty() {
+                        let _ = cmd_tx.send(PlatformCmd::OpenFiles(open_paths));
+                        wake();
+                    }
+                    if !enqueue_paths.is_empty() {
+                        let _ = cmd_tx.send(PlatformCmd::EnqueueFiles(enqueue_paths));
+                        wake();
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(60));
+                }
+                Err(_) => break,
             }
         }
     }

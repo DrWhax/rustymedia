@@ -14,6 +14,8 @@ pub struct AppState {
     pub subtitle_enabled: bool,
     pub subtitle_font_scale: f32,
     pub subtitle_bg_opacity: f32,
+    pub hq_scaling: bool,
+    pub night_mode: bool,
     pub repeat: RepeatMode,
     pub shuffle: bool,
     /// Most-recently-used list of `(canonical_path, position_secs)`.
@@ -28,6 +30,8 @@ impl Default for AppState {
             subtitle_enabled: true,
             subtitle_font_scale: 1.0,
             subtitle_bg_opacity: 0.65,
+            hq_scaling: true,
+            night_mode: false,
             repeat: RepeatMode::Off,
             shuffle: false,
             resume: Vec::new(),
@@ -88,6 +92,8 @@ impl AppState {
                         st.subtitle_bg_opacity = val.clamp(0.0, 1.0);
                     }
                 }
+                "hq_scaling" => st.hq_scaling = v.trim() != "false",
+                "night_mode" => st.night_mode = v.trim() == "true",
                 "repeat" => {
                     st.repeat = match v.trim() {
                         "all" => RepeatMode::All,
@@ -127,6 +133,8 @@ impl AppState {
             "subtitle_bg_opacity={:.3}\n",
             self.subtitle_bg_opacity.clamp(0.0, 1.0)
         ));
+        out.push_str(&format!("hq_scaling={}\n", self.hq_scaling));
+        out.push_str(&format!("night_mode={}\n", self.night_mode));
         let rep = match self.repeat {
             RepeatMode::Off => "off",
             RepeatMode::All => "all",

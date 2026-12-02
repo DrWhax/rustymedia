@@ -64,6 +64,37 @@ enum ActivePopover {
     Info,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AspectMode {
+    Fit,
+    Fill,
+    Ratio16x9,
+    Ratio4x3,
+    Ratio235,
+}
+
+impl AspectMode {
+    fn next(self) -> Self {
+        match self {
+            Self::Fit => Self::Fill,
+            Self::Fill => Self::Ratio16x9,
+            Self::Ratio16x9 => Self::Ratio4x3,
+            Self::Ratio4x3 => Self::Ratio235,
+            Self::Ratio235 => Self::Fit,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Fit => "Fit",
+            Self::Fill => "Fill",
+            Self::Ratio16x9 => "16:9",
+            Self::Ratio4x3 => "4:3",
+            Self::Ratio235 => "2.35:1",
+        }
+    }
+}
+
 struct RustyMediaApp {
     player: Option<Player>,
     playlist: Playlist,
@@ -72,6 +103,11 @@ struct RustyMediaApp {
     state: AppState,
     platform: PlatformBridge,
     pgs_tex: Option<(u64, egui::TextureHandle)>,
+    aspect_mode: AspectMode,
+    manual_rotation_deg: u16,
+    hq_scaling: bool,
+    pending_screenshot: Option<PathBuf>,
+    screenshot_result: Arc<Mutex<Option<Result<String, String>>>>,
 
     gl_renderer: Arc<Mutex<Option<VideoGlRenderer>>>,
     decode_pref: DecodePreference,
@@ -119,6 +155,7 @@ impl RustyMediaApp {
         playlist.repeat = saved_state.repeat;
         playlist.shuffle = saved_state.shuffle;
 
+        let hq_scaling = saved_state.hq_scaling;
         let wake_ctx = cc.egui_ctx.clone();
         let mut app = Self {
             player: None,
@@ -127,6 +164,11 @@ impl RustyMediaApp {
             state: saved_state,
             platform: PlatformBridge::start(move || wake_ctx.request_repaint()),
             pgs_tex: None,
+            aspect_mode: AspectMode::Fit,
+            manual_rotation_deg: 0,
+            hq_scaling,
+            pending_screenshot: None,
+            screenshot_result: Arc::new(Mutex::new(None)),
             gl_renderer,
             decode_pref: cfg.decode_pref,
             render_node: cfg.render_node,
@@ -173,11 +215,14 @@ impl RustyMediaApp {
             self.state.subtitle_enabled = p.subtitles_enabled;
             self.state.subtitle_font_scale = p.subtitle_font_scale;
             self.state.subtitle_bg_opacity = p.subtitle_bg_opacity;
+            self.state.hq_scaling = self.hq_scaling;
+            self.state.night_mode = p.night_mode();
             self.state.repeat = self.playlist.repeat;
             self.state.shuffle = self.playlist.shuffle;
             self.state.set_resume(&p.path, pos, dur);
             self.state.save();
         } else {
+            self.state.hq_scaling = self.hq_scaling;
             self.state.repeat = self.playlist.repeat;
             self.state.shuffle = self.playlist.shuffle;
             self.state.save();
@@ -216,6 +261,12 @@ impl RustyMediaApp {
             .map(|p| p.subtitle_bg_opacity)
             .unwrap_or(self.state.subtitle_bg_opacity);
 
+        let night_mode = self
+            .player
+            .as_ref()
+            .map(|p| p.night_mode())
+            .unwrap_or(self.state.night_mode);
+
         let zero_copy = self
             .gl_renderer
             .lock()
@@ -241,6 +292,8 @@ impl RustyMediaApp {
                 p.subtitles_enabled = sub_enabled;
                 p.subtitle_font_scale = sub_scale;
                 p.subtitle_bg_opacity = sub_bg;
+                p.set_night_mode(night_mode);
+                self.manual_rotation_deg = 0;
 
                 let resume_pos = if resume {
                     if item.last_position_secs > 1.0 {
@@ -594,11 +647,51 @@ impl RustyMediaApp {
                 Key::PageUp => {
                     self.play_prev();
                 }
-                Key::C | Key::S => {
+                Key::C => {
                     if let Some(ref mut p) = self.player {
                         p.subtitles_enabled = !p.subtitles_enabled;
                         let en = p.subtitles_enabled;
                         self.toast(if en { "Subtitles on" } else { "Subtitles off" });
+                    }
+                }
+                Key::S => {
+                    if shift {
+                        if self.player.is_some() {
+                            self.pending_screenshot = Some(next_screenshot_path());
+                        }
+                    } else if let Some(ref mut p) = self.player {
+                        p.subtitles_enabled = !p.subtitles_enabled;
+                        let en = p.subtitles_enabled;
+                        self.toast(if en { "Subtitles on" } else { "Subtitles off" });
+                    }
+                }
+                Key::R => {
+                    self.manual_rotation_deg = (self.manual_rotation_deg + 90) % 360;
+                    let total = self
+                        .player
+                        .as_ref()
+                        .map(|p| (p.video_rotation_deg() + self.manual_rotation_deg) % 360)
+                        .unwrap_or(self.manual_rotation_deg);
+                    self.toast(format!("Rotate {total}°"));
+                }
+                Key::G => {
+                    if let Some(ref mut p) = self.player {
+                        let now = p.position_secs();
+                        let msg = match p.ab_loop {
+                            (None, _) => {
+                                p.ab_loop = (Some(now), None);
+                                format!("Loop A: {}", format_time(now))
+                            }
+                            (Some(a), None) if now > a + 0.1 => {
+                                p.ab_loop = (Some(a), Some(now));
+                                format!("Loop {} – {}", format_time(a), format_time(now))
+                            }
+                            _ => {
+                                p.ab_loop = (None, None);
+                                "Loop cleared".into()
+                            }
+                        };
+                        self.toast(msg);
                     }
                 }
                 Key::Z => {
@@ -634,7 +727,10 @@ impl RustyMediaApp {
                     }
                 }
                 Key::A => {
-                    if let Some(ref mut p) = self.player {
+                    if shift {
+                        self.aspect_mode = self.aspect_mode.next();
+                        self.toast(format!("Aspect: {}", self.aspect_mode.label()));
+                    } else if let Some(ref mut p) = self.player {
                         let count = p.info.audio_tracks.len();
                         if count > 0 {
                             let next = match p.active_audio_track {
@@ -749,9 +845,41 @@ impl eframe::App for RustyMediaApp {
                         p.set_volume(vol);
                     }
                 }
+                PlatformCmd::OpenFiles(paths) => {
+                    self.playlist.clear();
+                    let added = self.playlist.add_paths(&paths);
+                    if added > 0 {
+                        if added > 1 {
+                            self.show_queue = true;
+                        }
+                        self.play_queue_index(0, None, true);
+                    }
+                }
+                PlatformCmd::EnqueueFiles(paths) => {
+                    let was_empty = self.playlist.is_empty();
+                    let added = self.playlist.add_paths(&paths);
+                    if added > 0 {
+                        self.toast(format!("Added {added} to queue"));
+                        if was_empty {
+                            self.play_queue_index(0, None, true);
+                        }
+                    }
+                }
                 PlatformCmd::Quit => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
+            }
+        }
+
+        let screenshot_res = self
+            .screenshot_result
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some(res) = screenshot_res {
+            match res {
+                Ok(name) => self.toast(format!("Saved {name}")),
+                Err(e) => self.error_banner = Some(e),
             }
         }
 
@@ -1082,7 +1210,7 @@ impl RustyMediaApp {
         }
     }
 
-    fn draw_video_canvas(&self, ui: &mut egui::Ui, bounds: Rect) -> Rect {
+    fn draw_video_canvas(&mut self, ui: &mut egui::Ui, bounds: Rect) -> Rect {
         let Some(ref player) = self.player else {
             return bounds;
         };
@@ -1090,37 +1218,81 @@ impl RustyMediaApp {
             return bounds;
         };
 
-        let video_aspect = if frame.height > 0 {
-            frame.width as f32 / frame.height as f32
+        let rotation_deg = (player.video_rotation_deg() + self.manual_rotation_deg) % 360;
+        let swapped = rotation_deg == 90 || rotation_deg == 270;
+        let (eff_w, eff_h) = if swapped {
+            (frame.height, frame.width)
+        } else {
+            (frame.width, frame.height)
+        };
+        let natural_aspect = if eff_h > 0 {
+            eff_w as f32 / eff_h as f32
         } else {
             16.0 / 9.0
         };
         let avail_aspect = bounds.width() / bounds.height().max(1.0);
-        let video_rect = if avail_aspect > video_aspect {
-            let w = bounds.height() * video_aspect;
+        let target_aspect = match self.aspect_mode {
+            AspectMode::Fit | AspectMode::Fill => natural_aspect,
+            AspectMode::Ratio16x9 => 16.0 / 9.0,
+            AspectMode::Ratio4x3 => 4.0 / 3.0,
+            AspectMode::Ratio235 => 2.35,
+        };
+        let video_rect = if self.aspect_mode == AspectMode::Fill {
+            if avail_aspect > target_aspect {
+                let h = bounds.width() / target_aspect;
+                Rect::from_center_size(bounds.center(), Vec2::new(bounds.width(), h))
+            } else {
+                let w = bounds.height() * target_aspect;
+                Rect::from_center_size(bounds.center(), Vec2::new(w, bounds.height()))
+            }
+        } else if avail_aspect > target_aspect {
+            let w = bounds.height() * target_aspect;
             Rect::from_center_size(bounds.center(), Vec2::new(w, bounds.height()))
         } else {
-            let h = bounds.width() / video_aspect;
+            let h = bounds.width() / target_aspect;
             Rect::from_center_size(bounds.center(), Vec2::new(bounds.width(), h))
         };
 
         let frame_arc = Arc::clone(frame);
         let color = player.video_color();
+        let hq_scale = self.hq_scaling;
+        let screenshot_path = self.pending_screenshot.take();
+        let screenshot_result = Arc::clone(&self.screenshot_result);
         let gl_renderer = Arc::clone(&self.gl_renderer);
         let callback = egui::PaintCallback {
             rect: video_rect,
-            callback: Arc::new(egui_glow::CallbackFn::new(move |_info, painter| {
+            callback: Arc::new(egui_glow::CallbackFn::new(move |info, painter| {
                 let gl = painter.gl();
                 if let Ok(mut guard) = gl_renderer.lock() {
                     if let Some(ref mut renderer) = *guard {
                         renderer.upload_if_needed(gl, &frame_arc, color, generation);
-                        renderer.paint(gl);
+                        renderer.paint(gl, hq_scale, rotation_deg);
+                        if let Some(ref path) = screenshot_path {
+                            let vp = info.viewport_in_pixels();
+                            let res = video_gl::capture_viewport_png(
+                                gl,
+                                vp.left_px,
+                                vp.from_bottom_px,
+                                vp.width_px,
+                                vp.height_px,
+                                path,
+                            )
+                            .map(|()| {
+                                path.file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("screenshot.png")
+                                    .to_string()
+                            });
+                            if let Ok(mut out) = screenshot_result.lock() {
+                                *out = Some(res);
+                            }
+                        }
                     }
                 }
             })),
         };
         ui.painter().add(callback);
-        video_rect
+        video_rect.intersect(bounds)
     }
 
     fn draw_queue_panel(&mut self, ctx: &egui::Context, rect: Rect) {
@@ -1706,6 +1878,26 @@ impl RustyMediaApp {
                     }
                 }
 
+                // Subtle A-B loop range highlight on the seek track
+                if dur > 0.0 {
+                    if let Some(a) = p.ab_loop.0 {
+                        let ax = track_rect.min.x
+                            + track_rect.width() * ((a / dur).clamp(0.0, 1.0) as f32);
+                        pnt.line_segment(
+                            [Pos2::new(ax, track_y - 5.5), Pos2::new(ax, track_y + 5.5)],
+                            Stroke::new(1.5, Color32::from_rgb(220, 220, 220)),
+                        );
+                        if let Some(b) = p.ab_loop.1 {
+                            let bx = track_rect.min.x
+                                + track_rect.width() * ((b / dur).clamp(0.0, 1.0) as f32);
+                            pnt.line_segment(
+                                [Pos2::new(bx, track_y - 5.5), Pos2::new(bx, track_y + 5.5)],
+                                Stroke::new(1.5, Color32::from_rgb(220, 220, 220)),
+                            );
+                        }
+                    }
+                }
+
                 let thumb_r = if scrub_resp.hovered() || self.scrubbing {
                     6.0
                 } else {
@@ -2017,6 +2209,53 @@ impl RustyMediaApp {
                             }
                         });
 
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new("Aspect").size(12.0).color(FG_MUTED));
+                        ui.add_space(3.0);
+                        ui.horizontal_wrapped(|ui| {
+                            for mode in [
+                                AspectMode::Fit,
+                                AspectMode::Fill,
+                                AspectMode::Ratio16x9,
+                                AspectMode::Ratio4x3,
+                                AspectMode::Ratio235,
+                            ] {
+                                if ui
+                                    .selectable_label(self.aspect_mode == mode, mode.label())
+                                    .clicked()
+                                {
+                                    self.aspect_mode = mode;
+                                }
+                            }
+                        });
+
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut self.hq_scaling, "Bicubic");
+                            let mut night = p.night_mode();
+                            if ui.checkbox(&mut night, "Night mode").changed() {
+                                p.set_night_mode(night);
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            let total_rot =
+                                (p.video_rotation_deg() + self.manual_rotation_deg) % 360;
+                            if ui.button(format!("Rotate ({total_rot}°)")).clicked() {
+                                self.manual_rotation_deg = (self.manual_rotation_deg + 90) % 360;
+                            }
+                            if ui.button("Screenshot").clicked() {
+                                self.pending_screenshot = Some(next_screenshot_path());
+                                self.popover = ActivePopover::None;
+                            }
+                        });
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::Slider::new(&mut p.av_sync_offset_ms, -2000..=2000)
+                                .text("A/V (ms)"),
+                        );
+
                         if !p.info.audio_tracks.is_empty() {
                             ui.add_space(8.0);
                             ui.separator();
@@ -2174,6 +2413,17 @@ impl RustyMediaApp {
             self.popover = ActivePopover::None;
         }
     }
+}
+
+fn next_screenshot_path() -> PathBuf {
+    let dir = std::env::var("HOME")
+        .map(|h| PathBuf::from(h).join("Pictures"))
+        .unwrap_or_else(|_| PathBuf::from("."));
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    dir.join(format!("rustymedia-{secs}.png"))
 }
 
 fn format_audio_label(idx: usize, at: &crate::demux::AudioTrackInfo) -> String {

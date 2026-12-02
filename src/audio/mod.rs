@@ -474,6 +474,8 @@ struct AudioBufferState {
     clock_valid: bool,
     /// Current playback speed for advancing clock per played frame.
     speed: f32,
+    /// Envelope tracker for Night Mode dynamic range compression.
+    drc_env: f32,
 }
 
 pub struct AudioOutput {
@@ -483,6 +485,7 @@ pub struct AudioOutput {
     state: Arc<Mutex<AudioBufferState>>,
     paused: Arc<AtomicBool>,
     muted: Arc<AtomicBool>,
+    night_mode: Arc<AtomicBool>,
     volume_bits: Arc<AtomicU32>,
 }
 
@@ -493,9 +496,11 @@ impl AudioOutput {
             clock_pts_ns: 0,
             clock_valid: false,
             speed: 1.0,
+            drc_env: 0.05,
         }));
         let paused = Arc::new(AtomicBool::new(false));
         let muted = Arc::new(AtomicBool::new(false));
+        let night_mode = Arc::new(AtomicBool::new(false));
         let volume_bits = Arc::new(AtomicU32::new(1.0f32.to_bits()));
 
         let host = cpal::default_host();
@@ -508,6 +513,7 @@ impl AudioOutput {
                 state,
                 paused,
                 muted,
+                night_mode,
                 volume_bits,
             };
         };
@@ -523,6 +529,7 @@ impl AudioOutput {
                     state,
                     paused,
                     muted,
+                    night_mode,
                     volume_bits,
                 };
             }
@@ -536,6 +543,7 @@ impl AudioOutput {
         let st = Arc::clone(&state);
         let p_flag = Arc::clone(&paused);
         let m_flag = Arc::clone(&muted);
+        let n_flag = Arc::clone(&night_mode);
         let v_bits = Arc::clone(&volume_bits);
 
         let err_fn = |err| log::error!("CPAL audio stream error: {err}");
@@ -544,7 +552,16 @@ impl AudioOutput {
             cpal::SampleFormat::F32 => device.build_output_stream(
                 stream_config,
                 move |data: &mut [f32], _| {
-                    fill_audio_buffer(data, sample_rate, channels, &st, &p_flag, &m_flag, &v_bits);
+                    fill_audio_buffer(
+                        data,
+                        sample_rate,
+                        channels,
+                        &st,
+                        &p_flag,
+                        &m_flag,
+                        &n_flag,
+                        &v_bits,
+                    );
                 },
                 err_fn,
                 None,
@@ -560,6 +577,7 @@ impl AudioOutput {
                         &st,
                         &p_flag,
                         &m_flag,
+                        &n_flag,
                         &v_bits,
                     );
                     for (d, s) in data.iter_mut().zip(tmp.iter()) {
@@ -578,6 +596,7 @@ impl AudioOutput {
                     state,
                     paused,
                     muted,
+                    night_mode,
                     volume_bits,
                 };
             }
@@ -611,6 +630,7 @@ impl AudioOutput {
             state,
             paused,
             muted,
+            night_mode,
             volume_bits,
         }
     }
@@ -625,6 +645,10 @@ impl AudioOutput {
 
     pub fn set_muted(&self, mute: bool) {
         self.muted.store(mute, Ordering::Relaxed);
+    }
+
+    pub fn set_night_mode(&self, on: bool) {
+        self.night_mode.store(on, Ordering::Relaxed);
     }
 
     pub fn set_volume(&self, vol: f32) {
@@ -689,6 +713,7 @@ impl AudioOutput {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fill_audio_buffer(
     out: &mut [f32],
     sample_rate: u32,
@@ -696,6 +721,7 @@ fn fill_audio_buffer(
     state: &Arc<Mutex<AudioBufferState>>,
     paused: &Arc<AtomicBool>,
     muted: &Arc<AtomicBool>,
+    night_mode: &Arc<AtomicBool>,
     volume_bits: &Arc<AtomicU32>,
 ) {
     if paused.load(Ordering::Relaxed) {
@@ -708,21 +734,33 @@ fn fill_audio_buffer(
     } else {
         f32::from_bits(volume_bits.load(Ordering::Relaxed))
     };
+    let drc = night_mode.load(Ordering::Relaxed);
 
     let Ok(mut g) = state.lock() else {
         out.fill(0.0);
         return;
     };
 
+    let mut env = g.drc_env;
     let mut written = 0usize;
     for dst in out.iter_mut() {
-        if let Some(s) = g.queue.pop_front() {
+        if let Some(mut s) = g.queue.pop_front() {
+            if drc {
+                // Smooth dynamic range compressor: lifts quiet dialogue, tames sudden loud peaks
+                let level = s.abs();
+                let coeff = if level > env { 0.015 } else { 0.00025 };
+                env += coeff * (level - env);
+                let target = 0.22f32;
+                let comp_gain = (target / env.max(0.035)).clamp(0.45, 2.8);
+                s = (s * comp_gain).tanh();
+            }
             *dst = (s * gain).clamp(-1.0, 1.0);
             written += 1;
         } else {
             *dst = 0.0;
         }
     }
+    g.drc_env = env;
 
     if written > 0 && g.clock_valid {
         let frames_played = written / channels.max(1) as usize;

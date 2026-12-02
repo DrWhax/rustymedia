@@ -21,13 +21,22 @@ use std::os::fd::AsRawFd;
 
 const VERT_SRC: &str = r#"#version 330 core
 out vec2 v_uv;
+uniform int u_rotation;
 void main() {
     // Fullscreen triangle covering clip space [-1, 1]
     vec2 pos = vec2(
         (gl_VertexID == 1) ? 3.0 : -1.0,
         (gl_VertexID == 2) ? 3.0 : -1.0
     );
-    v_uv = vec2((pos.x + 1.0) * 0.5, (1.0 - pos.y) * 0.5);
+    vec2 uv = vec2((pos.x + 1.0) * 0.5, (1.0 - pos.y) * 0.5);
+    if (u_rotation == 1) {
+        uv = vec2(uv.y, 1.0 - uv.x);
+    } else if (u_rotation == 2) {
+        uv = vec2(1.0 - uv.x, 1.0 - uv.y);
+    } else if (u_rotation == 3) {
+        uv = vec2(1.0 - uv.y, uv.x);
+    }
+    v_uv = uv;
     gl_Position = vec4(pos, 0.0, 1.0);
 }
 "#;
@@ -51,6 +60,9 @@ uniform int u_transfer;
 uniform int u_primaries;
 // Peak content luminance in nits for HDR tone-mapping (e.g. 1000.0)
 uniform float u_hdr_peak;
+// 0 = Bilinear, 1 = 5-tap Catmull-Rom Bicubic luma scaling
+uniform int u_hq_scale;
+uniform vec2 u_tex_size;
 
 // Visible sub-rectangle inside coded surface (for cropped Y-tiled DMA-BUF surfaces)
 uniform vec2 u_uv_offset;
@@ -59,6 +71,37 @@ uniform vec2 u_uv_min_y;
 uniform vec2 u_uv_max_y;
 uniform vec2 u_uv_min_c;
 uniform vec2 u_uv_max_c;
+
+// Fast 5-tap hardware-bilinear Catmull-Rom bicubic filter (Jimenez / Pettineo)
+float sample_luma_catmull_rom(sampler2D tex, vec2 uv, vec2 tex_size, vec2 mn, vec2 mx) {
+    vec2 sample_pos = uv * tex_size;
+    vec2 tex_pos1 = floor(sample_pos - 0.5) + 0.5;
+    vec2 f = sample_pos - tex_pos1;
+    vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    vec2 w3 = f * f * (-0.5 + 0.5 * f);
+
+    vec2 w12 = w1 + w2;
+    vec2 offset12 = w2 / max(w12, vec2(1e-5));
+
+    vec2 inv = 1.0 / tex_size;
+    vec2 tc0 = clamp((tex_pos1 - 1.0) * inv, mn, mx);
+    vec2 tc3 = clamp((tex_pos1 + 2.0) * inv, mn, mx);
+    vec2 tc12 = clamp((tex_pos1 + offset12) * inv, mn, mx);
+
+    float s = 0.0;
+    float wt = 0.0;
+    float w;
+
+    w = w12.x * w0.y;  s += texture(tex, vec2(tc12.x, tc0.y)).r * w;  wt += w;
+    w = w0.x  * w12.y; s += texture(tex, vec2(tc0.x, tc12.y)).r * w;  wt += w;
+    w = w12.x * w12.y; s += texture(tex, vec2(tc12.x, tc12.y)).r * w; wt += w;
+    w = w3.x  * w12.y; s += texture(tex, vec2(tc3.x, tc12.y)).r * w;  wt += w;
+    w = w12.x * w3.y;  s += texture(tex, vec2(tc12.x, tc3.y)).r * w;  wt += w;
+
+    return clamp(s / max(wt, 1e-5), 0.0, 1.0);
+}
 
 vec3 pq_eotf(vec3 x) {
     const float m1 = 2610.0 / 16384.0;
@@ -99,12 +142,16 @@ void main() {
     float v_raw;
 
     if (u_format == 0 || u_format == 1) {
-        y_raw = texture(u_tex_y, uv_y).r;
+        y_raw = (u_hq_scale == 1)
+            ? sample_luma_catmull_rom(u_tex_y, uv_y, u_tex_size, u_uv_min_y, u_uv_max_y)
+            : texture(u_tex_y, uv_y).r;
         vec2 uv = texture(u_tex_u, uv_c).rg;
         u_raw = uv.r;
         v_raw = uv.g;
     } else {
-        y_raw = texture(u_tex_y, uv_y).r;
+        y_raw = (u_hq_scale == 1)
+            ? sample_luma_catmull_rom(u_tex_y, uv_y, u_tex_size, u_uv_min_y, u_uv_max_y)
+            : texture(u_tex_y, uv_y).r;
         u_raw = texture(u_tex_u, uv_c).r;
         v_raw = texture(u_tex_v, uv_c).r;
     }
@@ -401,6 +448,9 @@ pub struct VideoGlRenderer {
     u_transfer: Option<glow::UniformLocation>,
     u_primaries: Option<glow::UniformLocation>,
     u_hdr_peak: Option<glow::UniformLocation>,
+    u_hq_scale: Option<glow::UniformLocation>,
+    u_tex_size: Option<glow::UniformLocation>,
+    u_rotation: Option<glow::UniformLocation>,
     u_uv_offset: Option<glow::UniformLocation>,
     u_uv_scale: Option<glow::UniformLocation>,
     u_uv_min_y: Option<glow::UniformLocation>,
@@ -414,6 +464,7 @@ pub struct VideoGlRenderer {
     uv_max_y: [f32; 2],
     uv_min_c: [f32; 2],
     uv_max_c: [f32; 2],
+    tex_size: [f32; 2],
 
     last_generation: u64,
     alloc_w: u32,
@@ -472,6 +523,9 @@ impl VideoGlRenderer {
             let u_transfer = gl.get_uniform_location(program, "u_transfer");
             let u_primaries = gl.get_uniform_location(program, "u_primaries");
             let u_hdr_peak = gl.get_uniform_location(program, "u_hdr_peak");
+            let u_hq_scale = gl.get_uniform_location(program, "u_hq_scale");
+            let u_tex_size = gl.get_uniform_location(program, "u_tex_size");
+            let u_rotation = gl.get_uniform_location(program, "u_rotation");
             let u_uv_offset = gl.get_uniform_location(program, "u_uv_offset");
             let u_uv_scale = gl.get_uniform_location(program, "u_uv_scale");
             let u_uv_min_y = gl.get_uniform_location(program, "u_uv_min_y");
@@ -511,6 +565,9 @@ impl VideoGlRenderer {
                 u_transfer,
                 u_primaries,
                 u_hdr_peak,
+                u_hq_scale,
+                u_tex_size,
+                u_rotation,
                 u_uv_offset,
                 u_uv_scale,
                 u_uv_min_y,
@@ -523,6 +580,7 @@ impl VideoGlRenderer {
                 uv_max_y: [1.0, 1.0],
                 uv_min_c: [0.0, 0.0],
                 uv_max_c: [1.0, 1.0],
+                tex_size: [1.0, 1.0],
                 last_generation: 0,
                 alloc_w: 0,
                 alloc_h: 0,
@@ -564,6 +622,7 @@ impl VideoGlRenderer {
         let vw = vis_w.max(1) as f32;
         let vh = vis_h.max(1) as f32;
 
+        self.tex_size = [cw, ch];
         self.uv_offset = [cx / cw, cy / ch];
         self.uv_scale = [vw / cw, vh / ch];
         self.uv_min_y = [(cx + 0.5) / cw, (cy + 0.5) / ch];
@@ -925,7 +984,7 @@ impl VideoGlRenderer {
         self.has_frame = true;
     }
 
-    pub fn paint(&self, gl: &glow::Context) {
+    pub fn paint(&self, gl: &glow::Context, hq_scale: bool, rotation_deg: u16) {
         if !self.has_frame {
             return;
         }
@@ -935,6 +994,7 @@ impl VideoGlRenderer {
             Some(PixelFormat::I420) => 2,
             None => return,
         };
+        let rot_id = ((rotation_deg / 90) % 4) as i32;
 
         unsafe {
             gl.use_program(Some(self.program));
@@ -980,6 +1040,9 @@ impl VideoGlRenderer {
             gl.uniform_1_i32(self.u_transfer.as_ref(), transfer_id);
             gl.uniform_1_i32(self.u_primaries.as_ref(), primaries_id);
             gl.uniform_1_f32(self.u_hdr_peak.as_ref(), peak_nits);
+            gl.uniform_1_i32(self.u_hq_scale.as_ref(), i32::from(hq_scale));
+            gl.uniform_2_f32(self.u_tex_size.as_ref(), self.tex_size[0], self.tex_size[1]);
+            gl.uniform_1_i32(self.u_rotation.as_ref(), rot_id);
             gl.uniform_2_f32(self.u_uv_offset.as_ref(), self.uv_offset[0], self.uv_offset[1]);
             gl.uniform_2_f32(self.u_uv_scale.as_ref(), self.uv_scale[0], self.uv_scale[1]);
             gl.uniform_2_f32(self.u_uv_min_y.as_ref(), self.uv_min_y[0], self.uv_min_y[1]);
@@ -1123,4 +1186,87 @@ unsafe fn upload_2d(
             );
         }
     }
+}
+
+/// Captures the rendered video rectangle from the active OpenGL framebuffer and writes a
+/// valid compressed RGB PNG to `path` (works seamlessly with zero-copy DMA-BUF + HDR tone-mapping).
+pub fn capture_viewport_png(
+    gl: &glow::Context,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    path: &std::path::Path,
+) -> Result<(), String> {
+    if w <= 0 || h <= 0 {
+        return Err("empty capture viewport".into());
+    }
+    let uw = w as usize;
+    let uh = h as usize;
+    let mut rgba = vec![0u8; uw * uh * 4];
+    unsafe {
+        gl.pixel_store_i32(glow::PACK_ALIGNMENT, 1);
+        gl.read_pixels(
+            x,
+            y,
+            w,
+            h,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelPackData::Slice(Some(&mut rgba)),
+        );
+    }
+    let png = encode_rgb_png_flipped(&rgba, w as u32, h as u32);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(path, png).map_err(|e| format!("write screenshot: {e}"))
+}
+
+fn encode_rgb_png_flipped(rgba_bottom_up: &[u8], w: u32, h: u32) -> Vec<u8> {
+    let uw = w as usize;
+    let uh = h as usize;
+    let mut raw = Vec::with_capacity((uw * 3 + 1) * uh);
+    for row in (0..uh).rev() {
+        raw.push(0); // PNG filter type 0 (None)
+        let base = row * uw * 4;
+        for col in 0..uw {
+            let p = base + col * 4;
+            raw.push(rgba_bottom_up[p]);
+            raw.push(rgba_bottom_up[p + 1]);
+            raw.push(rgba_bottom_up[p + 2]);
+        }
+    }
+    let idat = miniz_oxide::deflate::compress_to_vec_zlib(&raw, 6);
+
+    let mut out = Vec::with_capacity(idat.len() + 64);
+    out.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]); // PNG signature
+
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&w.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&h.to_be_bytes());
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = 2; // RGB
+    write_png_chunk(&mut out, *b"IHDR", &ihdr);
+    write_png_chunk(&mut out, *b"IDAT", &idat);
+    write_png_chunk(&mut out, *b"IEND", &[]);
+    out
+}
+
+fn write_png_chunk(dst: &mut Vec<u8>, tag: [u8; 4], data: &[u8]) {
+    dst.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    dst.extend_from_slice(&tag);
+    dst.extend_from_slice(data);
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in tag.iter().chain(data.iter()) {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    dst.extend_from_slice(&(!crc).to_be_bytes());
 }

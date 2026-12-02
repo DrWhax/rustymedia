@@ -113,6 +113,7 @@ pub enum SubtitleCodec {
     WebVtt,
     MovText,
     Pgs,
+    VobSub,
 }
 
 impl std::fmt::Display for SubtitleCodec {
@@ -123,6 +124,7 @@ impl std::fmt::Display for SubtitleCodec {
             Self::WebVtt => write!(f, "WebVTT"),
             Self::MovText => write!(f, "MOV Text"),
             Self::Pgs => write!(f, "PGS"),
+            Self::VobSub => write!(f, "VobSub"),
         }
     }
 }
@@ -196,6 +198,25 @@ impl ColorInfo {
     pub fn is_hdr(&self) -> bool {
         matches!(self.transfer, ColorTransfer::Pq | ColorTransfer::Hlg)
     }
+
+    /// Fill in any unspecified fields from a fallback source (e.g. SPS VUI).
+    pub fn merge_fallback(&mut self, fb: ColorInfo) {
+        if self.matrix == ColorMatrix::Auto {
+            self.matrix = fb.matrix;
+        }
+        if self.transfer == ColorTransfer::Sdr && fb.transfer != ColorTransfer::Sdr {
+            self.transfer = fb.transfer;
+        }
+        if self.primaries == ColorPrimaries::Auto {
+            self.primaries = fb.primaries;
+        }
+        if !self.full_range && fb.full_range {
+            self.full_range = true;
+        }
+        if self.max_cll == 0 {
+            self.max_cll = fb.max_cll;
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -216,6 +237,8 @@ pub struct VideoTrackInfo {
     pub fps: Option<f64>,
     pub extradata: Vec<u8>,
     pub color: ColorInfo,
+    /// Clockwise display rotation in degrees (0, 90, 180, 270) from container matrix.
+    pub rotation_deg: u16,
     pub language: Option<String>,
     pub name: Option<String>,
 }

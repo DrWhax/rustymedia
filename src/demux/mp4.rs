@@ -36,6 +36,7 @@ struct TrackBuild {
     width: u32,
     height: u32,
     color: ColorInfo,
+    rotation_deg: u16,
     sample_rate: u32,
     channels: u16,
     bits_per_sample: u16,
@@ -167,6 +168,13 @@ impl<R: Read + Seek + Send> Mp4Demuxer<R> {
             match kind {
                 TrackKind::Video => {
                     if let Some(ref codec) = t.video_codec {
+                        let mut color = t.color;
+                        if let Some(vui) = crate::video::bitstream::parse_sps_color_info(
+                            codec.clone(),
+                            &t.extradata,
+                        ) {
+                            color.merge_fallback(vui);
+                        }
                         video_tracks.push(VideoTrackInfo {
                             id: t.id,
                             codec: codec.clone(),
@@ -174,7 +182,8 @@ impl<R: Read + Seek + Send> Mp4Demuxer<R> {
                             height: if t.height > 0 { t.height } else { t.tkhd_height },
                             fps,
                             extradata: t.extradata.clone(),
-                            color: t.color,
+                            color,
+                            rotation_deg: t.rotation_deg,
                             language: t.language.clone(),
                             name: t.name.clone(),
                         });
@@ -637,9 +646,22 @@ fn parse_trak<R: Read + Seek>(
                     let _ = read_u32_be(r)?;
                     let _ = read_u32_be(r)?;
                 }
-                // Skip reserved(8), layer(2), alt_group(2), vol(2), reserved(2), matrix(36) = 52 bytes
+                // Skip reserved(8), layer(2), alt_group(2), vol(2), reserved(2) = 16 bytes, then 3x3 matrix (36 bytes)
                 let cur = r.stream_position()?;
                 if cur + 52 + 8 <= be {
+                    r.seek(SeekFrom::Start(cur + 16))?;
+                    let a = read_i32_be(r)? as f64 / 65536.0;
+                    let b = read_i32_be(r)? as f64 / 65536.0;
+                    let _u = read_i32_be(r)?;
+                    let c = read_i32_be(r)? as f64 / 65536.0;
+                    let d = read_i32_be(r)? as f64 / 65536.0;
+                    // Clockwise display rotation from 2x2 upper-left tkhd matrix (row-vector [x,y]*M, +y down):
+                    // 90° CW has a=0, b=+1, c=-1, d=0 -> atan2(b, a) = +90°.
+                    let deg = b.atan2(a).to_degrees().rem_euclid(360.0);
+                    let snapped = ((deg / 90.0).round() as u16 * 90) % 360;
+                    if (a.abs() + b.abs() + c.abs() + d.abs()) > 0.1 {
+                        tb.rotation_deg = snapped;
+                    }
                     r.seek(SeekFrom::Start(cur + 52))?;
                     tb.tkhd_width = read_u32_be(r)? >> 16;
                     tb.tkhd_height = read_u32_be(r)? >> 16;

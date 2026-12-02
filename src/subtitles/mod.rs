@@ -2,11 +2,13 @@
 //! Blu-ray PGS bitmaps (`S_HDMV/PGS` / `.sup`), and embedded container subtitles.
 
 pub mod pgs;
+pub mod vobsub;
 
 use crate::demux::{Packet, SubtitleCodec};
 use anyhow::{Context, Result};
 pub use pgs::BitmapSubtitle;
 use pgs::{PgsDecoder, PgsEvent};
+use vobsub::VobSubDecoder;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -91,6 +93,7 @@ pub struct SubtitleTrack {
     pub cues: Vec<SubtitleCue>,
     ass_styles: HashMap<String, AssStyle>,
     pgs_dec: Option<PgsDecoder>,
+    vobsub_dec: Option<VobSubDecoder>,
 }
 
 impl SubtitleTrack {
@@ -111,6 +114,11 @@ impl SubtitleTrack {
         } else {
             None
         };
+        let vobsub_dec = if codec == SubtitleCodec::VobSub {
+            Some(VobSubDecoder::from_idx_header(extradata))
+        } else {
+            None
+        };
         Self {
             label,
             source_track_id: Some(track_id),
@@ -118,6 +126,7 @@ impl SubtitleTrack {
             cues: Vec::new(),
             ass_styles,
             pgs_dec,
+            vobsub_dec,
         }
     }
 
@@ -142,6 +151,7 @@ impl SubtitleTrack {
                 cues: Vec::new(),
                 ass_styles: HashMap::new(),
                 pgs_dec: None,
+                vobsub_dec: None,
             };
             for ev in PgsDecoder::parse_sup_file(&raw) {
                 track.apply_pgs_event(ev);
@@ -171,6 +181,7 @@ impl SubtitleTrack {
             cues,
             ass_styles,
             pgs_dec: None,
+            vobsub_dec: None,
         })
     }
 
@@ -224,6 +235,33 @@ impl SubtitleTrack {
             }
             return;
         }
+        if self.codec == SubtitleCodec::VobSub {
+            let dec = self
+                .vobsub_dec
+                .get_or_insert_with(|| VobSubDecoder::from_idx_header(&[]));
+            if let Some((start_ns, end_ns, bmp)) =
+                dec.decode_packet(&pkt.data, pkt.pts_ns, pkt.duration_ns as i64)
+            {
+                if !self
+                    .cues
+                    .iter()
+                    .any(|c| c.bitmap.is_some() && (c.start_ns - start_ns).abs() < 1_000_000)
+                {
+                    self.cues.push(SubtitleCue {
+                        start_ns,
+                        end_ns,
+                        alignment: SubAlignment::BottomCenter,
+                        lines: Vec::new(),
+                        bitmap: Some(bmp),
+                    });
+                    if self.cues.len() > 48 {
+                        let excess = self.cues.len() - 48;
+                        self.cues.drain(0..excess);
+                    }
+                }
+            }
+            return;
+        }
 
         let start_ns = pkt.pts_ns;
         let dur_ns = if pkt.duration_ns > 0 {
@@ -234,7 +272,7 @@ impl SubtitleTrack {
         let end_ns = start_ns + dur_ns;
 
         let cue = match self.codec {
-            SubtitleCodec::Pgs => return,
+            SubtitleCodec::Pgs | SubtitleCodec::VobSub => return,
             SubtitleCodec::SubRip | SubtitleCodec::WebVtt => {
                 let text = extract_text_packet(&pkt.data, self.codec);
                 if text.trim().is_empty() {

@@ -198,3 +198,413 @@ fn has_annex_b_start_code(data: &[u8]) -> bool {
     (data.len() >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 1)
         || (data.len() >= 3 && data[0] == 0 && data[1] == 0 && data[2] == 1)
 }
+
+// ============================================================================
+// Pure-Rust H.264 & HEVC SPS VUI Color Metadata Extractor (HDR fallback)
+// ============================================================================
+
+use crate::demux::{ColorInfo, VideoCodec};
+
+/// Extracts VUI color metadata (primaries, transfer, matrix, range) from H.264 (`avcC`/Annex B)
+/// or HEVC (`hvcC`/Annex B) extradata when container color boxes are missing or incomplete.
+pub fn parse_sps_color_info(codec: VideoCodec, extradata: &[u8]) -> Option<ColorInfo> {
+    if extradata.is_empty() {
+        return None;
+    }
+    match codec {
+        VideoCodec::H264 => {
+            let mut conv = AvccToAnnexB::new(extradata);
+            let mut annex = Vec::new();
+            conv.convert(&[], true, &mut annex);
+            for nal in iter_annex_b_nals(&annex) {
+                if !nal.is_empty() && (nal[0] & 0x1F) == 7 {
+                    let rbsp = remove_emulation_prevention(&nal[1..]);
+                    if let Some(c) = parse_h264_sps_vui(&rbsp) {
+                        return Some(c);
+                    }
+                }
+            }
+            None
+        }
+        VideoCodec::Hevc => {
+            let mut conv = HvccToAnnexB::new(extradata);
+            let mut annex = Vec::new();
+            conv.convert(&[], true, &mut annex);
+            for nal in iter_annex_b_nals(&annex) {
+                if nal.len() > 2 && ((nal[0] >> 1) & 0x3F) == 33 {
+                    let rbsp = remove_emulation_prevention(&nal[2..]);
+                    if let Some(c) = parse_hevc_sps_vui(&rbsp) {
+                        return Some(c);
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn iter_annex_b_nals(data: &[u8]) -> Vec<&[u8]> {
+    let mut nals = Vec::new();
+    let mut i = 0usize;
+    let mut nal_start: Option<usize> = None;
+    while i + 2 < data.len() {
+        let sc_len = if i + 3 < data.len()
+            && data[i] == 0
+            && data[i + 1] == 0
+            && data[i + 2] == 0
+            && data[i + 3] == 1
+        {
+            4
+        } else if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            3
+        } else {
+            0
+        };
+        if sc_len > 0 {
+            if let Some(s) = nal_start {
+                if i > s {
+                    nals.push(&data[s..i]);
+                }
+            }
+            i += sc_len;
+            nal_start = Some(i);
+        } else {
+            i += 1;
+        }
+    }
+    if let Some(s) = nal_start {
+        if data.len() > s {
+            nals.push(&data[s..]);
+        }
+    }
+    nals
+}
+
+fn remove_emulation_prevention(src: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(src.len());
+    let mut zeros = 0u32;
+    for &b in src {
+        if zeros >= 2 && b == 3 {
+            zeros = 0;
+            continue;
+        }
+        out.push(b);
+        if b == 0 {
+            zeros += 1;
+        } else {
+            zeros = 0;
+        }
+    }
+    out
+}
+
+struct BitReader<'a> {
+    data: &'a [u8],
+    bit_pos: usize,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, bit_pos: 0 }
+    }
+
+    fn bits_left(&self) -> usize {
+        (self.data.len() * 8).saturating_sub(self.bit_pos)
+    }
+
+    fn flag(&mut self) -> Option<bool> {
+        if self.bit_pos >= self.data.len() * 8 {
+            return None;
+        }
+        let byte = self.data[self.bit_pos >> 3];
+        let bit = (byte >> (7 - (self.bit_pos & 7))) & 1;
+        self.bit_pos += 1;
+        Some(bit != 0)
+    }
+
+    fn u(&mut self, n: usize) -> Option<u32> {
+        if n > 32 || self.bits_left() < n {
+            return None;
+        }
+        let mut v = 0u32;
+        for _ in 0..n {
+            v = (v << 1) | u32::from(self.flag()?);
+        }
+        Some(v)
+    }
+
+    fn skip(&mut self, n: usize) -> Option<()> {
+        if self.bits_left() < n {
+            return None;
+        }
+        self.bit_pos += n;
+        Some(())
+    }
+
+    fn ue(&mut self) -> Option<u32> {
+        let mut zeros = 0usize;
+        while !self.flag()? {
+            zeros += 1;
+            if zeros > 31 {
+                return None;
+            }
+        }
+        if zeros == 0 {
+            return Some(0);
+        }
+        let suffix = self.u(zeros)?;
+        Some(((1u32 << zeros) - 1).checked_add(suffix)?)
+    }
+
+    fn se(&mut self) -> Option<i32> {
+        let v = self.ue()?;
+        let mag = ((v + 1) >> 1) as i32;
+        Some(if v & 1 == 1 { mag } else { -mag })
+    }
+}
+
+fn parse_h264_sps_vui(rbsp: &[u8]) -> Option<ColorInfo> {
+    let mut r = BitReader::new(rbsp);
+    let profile_idc = r.u(8)?;
+    r.skip(16)?; // constraint flags + level_idc
+    let _sps_id = r.ue()?;
+
+    if matches!(
+        profile_idc,
+        100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
+    ) {
+        let chroma_format_idc = r.ue()?;
+        if chroma_format_idc == 3 {
+            r.skip(1)?; // separate_colour_plane_flag
+        }
+        let _bit_depth_luma = r.ue()?;
+        let _bit_depth_chroma = r.ue()?;
+        r.skip(1)?; // qpprime_y_zero_transform_bypass_flag
+        if r.flag()? {
+            let count = if chroma_format_idc != 3 { 8 } else { 12 };
+            for i in 0..count {
+                if r.flag()? {
+                    let sz = if i < 6 { 16 } else { 64 };
+                    let mut last = 8i32;
+                    let mut next = 8i32;
+                    for _ in 0..sz {
+                        if next != 0 {
+                            next = (last + r.se()? + 256) % 256;
+                        }
+                        if next != 0 {
+                            last = next;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let _log2_max_frame_num = r.ue()?;
+    let poc_type = r.ue()?;
+    if poc_type == 0 {
+        let _ = r.ue()?;
+    } else if poc_type == 1 {
+        r.skip(1)?;
+        let _ = r.se()?;
+        let _ = r.se()?;
+        let n = r.ue()? as usize;
+        for _ in 0..n.min(256) {
+            let _ = r.se()?;
+        }
+    }
+    let _max_refs = r.ue()?;
+    r.skip(1)?; // gaps_in_frame_num_value_allowed_flag
+    let _w_mbs = r.ue()?;
+    let _h_mbs = r.ue()?;
+    let frame_mbs_only = r.flag()?;
+    if !frame_mbs_only {
+        r.skip(1)?; // mb_adaptive_frame_field_flag
+    }
+    r.skip(1)?; // direct_8x8_inference_flag
+    if r.flag()? {
+        // frame_cropping_flag
+        let _ = r.ue()?;
+        let _ = r.ue()?;
+        let _ = r.ue()?;
+        let _ = r.ue()?;
+    }
+    if !r.flag()? {
+        // vui_parameters_present_flag
+        return None;
+    }
+    parse_vui_color_block(&mut r)
+}
+
+fn parse_hevc_sps_vui(rbsp: &[u8]) -> Option<ColorInfo> {
+    let mut r = BitReader::new(rbsp);
+    r.skip(4)?; // sps_video_parameter_set_id
+    let max_sub_layers_m1 = r.u(3)? as usize;
+    r.skip(1)?; // sps_temporal_id_nesting_flag
+
+    // profile_tier_level(1, max_sub_layers_m1)
+    r.skip(88)?; // general profile/flags/constraints
+    r.skip(8)?; // general_level_idc
+    let mut sub_profile = [false; 8];
+    let mut sub_level = [false; 8];
+    for i in 0..max_sub_layers_m1 {
+        sub_profile[i] = r.flag()?;
+        sub_level[i] = r.flag()?;
+    }
+    if max_sub_layers_m1 > 0 {
+        for _ in max_sub_layers_m1..8 {
+            r.skip(2)?;
+        }
+    }
+    for i in 0..max_sub_layers_m1 {
+        if sub_profile[i] {
+            r.skip(88)?;
+        }
+        if sub_level[i] {
+            r.skip(8)?;
+        }
+    }
+
+    let _sps_id = r.ue()?;
+    let chroma_format_idc = r.ue()?;
+    if chroma_format_idc == 3 {
+        r.skip(1)?; // separate_colour_plane_flag
+    }
+    let _w = r.ue()?;
+    let _h = r.ue()?;
+    if r.flag()? {
+        // conformance_window_flag
+        let _ = r.ue()?;
+        let _ = r.ue()?;
+        let _ = r.ue()?;
+        let _ = r.ue()?;
+    }
+    let _bd_luma = r.ue()?;
+    let _bd_chroma = r.ue()?;
+    let log2_max_poc_lsb_m4 = r.ue()? as usize;
+    let sub_layer_ordering = r.flag()?;
+    let start_layer = if sub_layer_ordering { 0 } else { max_sub_layers_m1 };
+    for _ in start_layer..=max_sub_layers_m1 {
+        let _ = r.ue()?;
+        let _ = r.ue()?;
+        let _ = r.ue()?;
+    }
+    let _ = r.ue()?; // log2_min_luma_coding_block_size_minus3
+    let _ = r.ue()?; // log2_diff_max_min_luma_coding_block_size
+    let _ = r.ue()?; // log2_min_luma_transform_block_size_minus2
+    let _ = r.ue()?; // log2_diff_max_min_luma_transform_block_size
+    let _ = r.ue()?; // max_transform_hierarchy_depth_inter
+    let _ = r.ue()?; // max_transform_hierarchy_depth_intra
+
+    if r.flag()? {
+        // scaling_list_enabled_flag
+        if r.flag()? {
+            // sps_scaling_list_data_present_flag
+            for size_id in 0..4usize {
+                let step = if size_id == 3 { 3 } else { 1 };
+                let mut m = 0usize;
+                while m < 6 {
+                    if !r.flag()? {
+                        let _ = r.ue()?;
+                    } else {
+                        let coef_num = (1usize << (4 + (size_id << 1))).min(64);
+                        if size_id > 1 {
+                            let _ = r.se()?;
+                        }
+                        for _ in 0..coef_num {
+                            let _ = r.se()?;
+                        }
+                    }
+                    m += step;
+                }
+            }
+        }
+    }
+    r.skip(1)?; // amp_enabled_flag
+    r.skip(1)?; // sample_adaptive_offset_enabled_flag
+    if r.flag()? {
+        // pcm_enabled_flag
+        r.skip(8)?; // pcm bit depths
+        let _ = r.ue()?;
+        let _ = r.ue()?;
+        r.skip(1)?;
+    }
+
+    // Short-term reference picture sets
+    let num_st_rps = r.ue()? as usize;
+    let mut num_delta_pocs = Vec::with_capacity(num_st_rps.min(64));
+    for idx in 0..num_st_rps.min(64) {
+        let inter_ref = if idx > 0 { r.flag()? } else { false };
+        if inter_ref {
+            let delta_idx_m1 = 0usize;
+            let ref_idx = idx.saturating_sub(delta_idx_m1 + 1);
+            let ref_count = num_delta_pocs.get(ref_idx).copied().unwrap_or(0);
+            r.skip(1)?; // delta_rps_sign
+            let _ = r.ue()?; // abs_delta_rps_minus1
+            let mut count = 0usize;
+            for _ in 0..=ref_count {
+                let used = r.flag()?;
+                let keep = if used { true } else { r.flag()? };
+                if keep {
+                    count += 1;
+                }
+            }
+            num_delta_pocs.push(count);
+        } else {
+            let num_neg = r.ue()? as usize;
+            let num_pos = r.ue()? as usize;
+            for _ in 0..num_neg.min(32) {
+                let _ = r.ue()?;
+                r.skip(1)?;
+            }
+            for _ in 0..num_pos.min(32) {
+                let _ = r.ue()?;
+                r.skip(1)?;
+            }
+            num_delta_pocs.push(num_neg + num_pos);
+        }
+    }
+
+    if r.flag()? {
+        // long_term_ref_pics_present_flag
+        let n = r.ue()? as usize;
+        let poc_bits = (log2_max_poc_lsb_m4 + 4).min(16);
+        for _ in 0..n.min(32) {
+            r.skip(poc_bits + 1)?;
+        }
+    }
+    r.skip(2)?; // sps_temporal_mvp_enabled_flag + strong_intra_smoothing_enabled_flag
+    if !r.flag()? {
+        // vui_parameters_present_flag
+        return None;
+    }
+    parse_vui_color_block(&mut r)
+}
+
+fn parse_vui_color_block(r: &mut BitReader<'_>) -> Option<ColorInfo> {
+    if r.flag()? {
+        // aspect_ratio_info_present_flag
+        let idc = r.u(8)?;
+        if idc == 255 {
+            r.skip(32)?; // sar_width + sar_height
+        }
+    }
+    if r.flag()? {
+        // overscan_info_present_flag
+        r.skip(1)?;
+    }
+    if !r.flag()? {
+        // video_signal_type_present_flag
+        return None;
+    }
+    r.skip(3)?; // video_format
+    let full_range = r.flag()?;
+    let (primaries, transfer, matrix) = if r.flag()? {
+        // colour_description_present_flag
+        (r.u(8)? as u16, r.u(8)? as u16, r.u(8)? as u16)
+    } else {
+        (2, 2, 2)
+    };
+    Some(ColorInfo::from_cicp(primaries, transfer, matrix, full_range))
+}

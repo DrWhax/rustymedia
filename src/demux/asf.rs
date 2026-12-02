@@ -169,6 +169,7 @@ impl AsfDemuxer {
                 fps: None,
                 extradata: vs.extra_data.clone(),
                 color: crate::demux::ColorInfo::default(),
+                rotation_deg: 0,
                 language: None,
                 name: None,
             });

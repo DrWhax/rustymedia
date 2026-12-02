@@ -7,9 +7,9 @@ A Linux video player written in pure Rust, with hardware video decoding provided
 - **Containers:** MP4 / M4V / MOV, MKV, WebM, WMV / ASF
 - **Video:** H.264, H.265 / HEVC (8-bit & 10-bit), VP8, VP9 (8-bit & 10-bit), AV1, WMV2, WMV3, VC-1
 - **Audio:** AAC, AC-3, E-AC-3 (DDP 5.1), Opus, Vorbis, MP1 / MP2 / MP3, FLAC, ALAC, PCM, ADPCM, WMA v1 / v2
-- **Subtitles:** SRT, WebVTT, ASS / SSA, Blu-ray PGS (`S_HDMV/PGS` / `.sup`), MP4 `tx3g` / `wvtt` (embedded and external)
+- **Subtitles:** SRT, WebVTT, ASS / SSA, Blu-ray PGS (`S_HDMV/PGS` / `.sup`), DVD VobSub (`S_VOBSUB`), MP4 `tx3g` / `wvtt` (embedded and external)
 - **Playlists:** M3U / M3U8, folders, multi-file queue
-- **Playback:** Zero-copy DMA-BUF, HDR10 / HLG → SDR tone-mapping, MKV / MP4 chapters, MPRIS2, idle inhibit, persistent resume
+- **Playback:** Zero-copy DMA-BUF, Catmull-Rom bicubic scaling, HDR10 / HLG → SDR tone-mapping (container + SPS VUI), MP4 auto-rotate, Night mode DRC, MKV / MP4 chapters, MPRIS2, idle inhibit, persistent resume
 
 ## Install
 
@@ -17,8 +17,8 @@ Requires a Rust toolchain and a local checkout of [`i915-rs`](https://github.com
 
 ```bash
 cargo build --release
-# or install into ~/.cargo/bin
-cargo install --path .
+# install binary + Linux .desktop file into ~/.local
+./install.sh
 ```
 
 ## Usage
@@ -26,6 +26,8 @@ cargo install --path .
 ```bash
 rustymedia                                  # open empty player
 rustymedia video.mkv                        # play a file
+rustymedia --reuse video.mkv                # open in an existing window
+rustymedia --enqueue ep2.mkv                # append to an existing window's queue
 rustymedia ep1.mkv ep2.mkv                  # play multiple files as a queue
 rustymedia ./videos/                        # queue a folder
 rustymedia playlist.m3u8                    # load an M3U/M3U8 playlist
@@ -44,6 +46,10 @@ rustymedia --probe video.mkv                # inspect tracks without opening GUI
 | `Up` / `Down` / Scroll | Volume `+5%` / `-5%` |
 | `M` | Mute |
 | `[` / `]` | Playback speed `-0.25x` / `+0.25x` |
+| `G` | Set / clear A-B loop (`A → B → Off`) |
+| `R` | Rotate video (`+90°`) |
+| `Shift+A` | Cycle aspect / fill (`Fit` / `Fill` / `16:9` / `4:3` / `2.35:1`) |
+| `Shift+S` | Save screenshot to `~/Pictures` |
 | `P` | Toggle queue panel |
 | `N` / `PgDn` / `PgUp` | Next / Previous item in queue |
 | `L` | Cycle repeat mode (`Off` / `All` / `One`) |

@@ -62,10 +62,15 @@ pub struct Player {
     pub subtitle_offset_ms: i64,
     pub subtitle_font_scale: f32,
     pub subtitle_bg_opacity: f32,
+    /// User A/V sync offset in milliseconds (positive delays video relative to audio).
+    pub av_sync_offset_ms: i64,
+    /// Optional A-B loop bounds in seconds `(A, B)`.
+    pub ab_loop: (Option<f64>, Option<f64>),
 
     paused: bool,
     preroll_buffering: bool,
     muted: bool,
+    night_mode: bool,
     volume: f32,
     speed: f32,
 
@@ -201,9 +206,12 @@ impl Player {
             subtitle_offset_ms: 0,
             subtitle_font_scale: 1.0,
             subtitle_bg_opacity: 0.65,
+            av_sync_offset_ms: 0,
+            ab_loop: (None, None),
             paused: false,
             preroll_buffering: has_video,
             muted: false,
+            night_mode: false,
             volume: 1.0,
             speed: 1.0,
             audio_out,
@@ -274,6 +282,23 @@ impl Player {
             .first()
             .map(|v| v.color)
             .unwrap_or_default()
+    }
+
+    pub fn video_rotation_deg(&self) -> u16 {
+        self.info
+            .video_tracks
+            .first()
+            .map(|v| v.rotation_deg)
+            .unwrap_or(0)
+    }
+
+    pub fn night_mode(&self) -> bool {
+        self.night_mode
+    }
+
+    pub fn set_night_mode(&mut self, on: bool) {
+        self.night_mode = on;
+        self.audio_out.set_night_mode(on);
     }
 
     pub fn chapters(&self) -> &[ChapterInfo] {
@@ -672,7 +697,13 @@ impl Player {
         }
 
         drop(st);
-        let clock_ns = self.position_ns();
+        let clock_ns = self.position_ns() - self.av_sync_offset_ms * 1_000_000;
+        if let (Some(a), Some(b)) = self.ab_loop {
+            if b > a + 0.1 && (self.position_ns() as f64 / 1e9) >= b {
+                self.seek_secs(a);
+                return false;
+            }
+        }
         let Ok(mut st) = self.shared.lock() else {
             return false;
         };

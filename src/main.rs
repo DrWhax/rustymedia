@@ -40,6 +40,14 @@ struct Cli {
     #[arg(long)]
     render_node: Option<String>,
 
+    /// Reuse an already-running RustyMedia window if available
+    #[arg(long)]
+    reuse: bool,
+
+    /// Append files to an already-running RustyMedia window's queue
+    #[arg(long)]
+    enqueue: bool,
+
     /// Probe container tracks and exit without opening the GUI
     #[arg(long)]
     probe: bool,
@@ -104,6 +112,12 @@ fn main() -> Result<()> {
         );
     }
 
+    if (cli.reuse || cli.enqueue) && !cli.files.is_empty() {
+        if platform::try_send_to_running_instance(&cli.files, cli.enqueue) {
+            return Ok(());
+        }
+    }
+
     gui::run_gui(gui::AppLaunchConfig {
         initial_files: cli.files,
         initial_subtitle: cli.sub,
@@ -126,14 +140,20 @@ fn run_probe(path: &Path) -> Result<()> {
     println!("Video tracks ({}):", info.video_tracks.len());
     for v in &info.video_tracks {
         let hdr = if v.color.is_hdr() { " HDR" } else { "" };
+        let rot = if v.rotation_deg != 0 {
+            format!(" rot={}°", v.rotation_deg)
+        } else {
+            String::new()
+        };
         println!(
-            "  [id={}] {} {}x{} fps={:?}{} extradata={}B",
+            "  [id={}] {} {}x{} fps={:?}{}{} extradata={}B",
             v.id,
             v.codec,
             v.width,
             v.height,
             v.fps.map(|f| (f * 100.0).round() / 100.0),
             hdr,
+            rot,
             v.extradata.len()
         );
     }
