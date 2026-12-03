@@ -315,6 +315,7 @@ impl<R: Read + Seek> FlvDemuxer<R> {
                 extradata: video_extradata,
                 color,
                 rotation_deg: 0,
+                interlaced: false,
                 language: None,
                 name: None,
             });
@@ -348,6 +349,7 @@ impl<R: Read + Seek> FlvDemuxer<R> {
             audio_tracks,
             subtitle_tracks: Vec::new(),
             chapters: Vec::new(),
+            cover_art: None,
         };
 
         Ok(Self {

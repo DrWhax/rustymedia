@@ -158,7 +158,7 @@ impl<R: Read + Seek> MpegPsDemuxer<R> {
         let mut tracks: HashMap<PsStreamKey, PsTrack> = HashMap::new();
         let mut track_order: Vec<PsStreamKey> = Vec::new();
         let mut base_pts_90k: Option<i64> = None;
-        let mut vid_dims: HashMap<PsStreamKey, (u32, u32, Option<f64>)> = HashMap::new();
+        let mut vid_dims: HashMap<PsStreamKey, (u32, u32, Option<f64>, bool)> = HashMap::new();
 
         // Scan initial probe window for PES packets
         let mut off = 0usize;
@@ -224,7 +224,8 @@ impl<R: Read + Seek> MpegPsDemuxer<R> {
                 }
                 if !vid_dims.contains_key(&key) {
                     if let Some((w, h, fps)) = probe_mpeg2_seq_header(payload) {
-                        vid_dims.insert(key, (w, h, fps));
+                        let interlaced = probe_mpeg2_interlaced(payload);
+                        vid_dims.insert(key, (w, h, fps, interlaced));
                     }
                 }
             } else if (0xC0..=0xDF).contains(&code) {
@@ -260,6 +261,22 @@ impl<R: Read + Seek> MpegPsDemuxer<R> {
                                 audio_codec: Some(AudioCodec::Ac3),
                                 sample_rate: 48_000,
                                 channels: 2,
+                                bits_per_sample: 16,
+                            },
+                        );
+                    }
+                } else if (0x88..=0x8F).contains(&sub_id) && payload.len() > 4 {
+                    if !tracks.contains_key(&key) {
+                        let id = (track_order.len() + 1) as u32;
+                        track_order.push(key);
+                        tracks.insert(
+                            key,
+                            PsTrack {
+                                track_id: id,
+                                kind: TrackKind::Audio,
+                                audio_codec: Some(AudioCodec::Dts),
+                                sample_rate: 48_000,
+                                channels: 6,
                                 bits_per_sample: 16,
                             },
                         );
@@ -328,7 +345,8 @@ impl<R: Read + Seek> MpegPsDemuxer<R> {
             let Some(t) = tracks.get(&key) else { continue };
             match t.kind {
                 TrackKind::Video => {
-                    let (w, h, fps) = vid_dims.get(&key).copied().unwrap_or((720, 480, Some(29.97)));
+                    let (w, h, fps, interlaced) =
+                        vid_dims.get(&key).copied().unwrap_or((720, 480, Some(29.97), false));
                     video_tracks.push(VideoTrackInfo {
                         id: t.track_id,
                         codec: VideoCodec::Mpeg2,
@@ -338,6 +356,7 @@ impl<R: Read + Seek> MpegPsDemuxer<R> {
                         extradata: Vec::new(),
                         color: ColorInfo::default(),
                         rotation_deg: 0,
+                        interlaced,
                         language: None,
                         name: None,
                     });
@@ -381,6 +400,7 @@ impl<R: Read + Seek> MpegPsDemuxer<R> {
             audio_tracks,
             subtitle_tracks,
             chapters: Vec::new(),
+            cover_art: None,
         };
 
         Ok(Self {
@@ -495,6 +515,17 @@ impl<R: Read + Seek> MpegPsDemuxer<R> {
                 } else {
                     cur_pts
                 };
+            } else if (0x88..=0x8F).contains(&sub_id) && payload.len() > 4 {
+                // DVD DTS: 4-byte subheader
+                self.pending.push_back(Packet {
+                    track_id: t.track_id,
+                    kind: TrackKind::Audio,
+                    pts_ns: ts,
+                    dts_ns: ts,
+                    duration_ns: 0,
+                    is_keyframe: true,
+                    data: payload[4..].to_vec(),
+                });
             } else if (0xA0..=0xA7).contains(&sub_id) && payload.len() > 7 {
                 // DVD LPCM: 7-byte subheader
                 self.pending.push_back(Packet {
@@ -773,6 +804,22 @@ fn mpeg2_frame_is_keyframe(data: &[u8]) -> bool {
         if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 && data[i + 3] == 0x00 {
             let pct = (data[i + 5] >> 3) & 0x07;
             return pct == 1;
+        }
+        i += 1;
+    }
+    false
+}
+
+pub(crate) fn probe_mpeg2_interlaced(data: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i + 9 < data.len() {
+        if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 && data[i + 3] == 0xB5 {
+            let ext_id = data[i + 4] >> 4;
+            if ext_id == 8 && i + 8 < data.len() {
+                // Picture Coding Extension: byte +8 bit 7 = progressive_frame
+                let progressive_frame = (data[i + 8] & 0x80) != 0;
+                return !progressive_frame;
+            }
         }
         i += 1;
     }

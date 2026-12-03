@@ -38,6 +38,7 @@ const ID_LANGUAGE_BCP47: u32 = 0x22B59D;
 const ID_CODEC_ID: u32 = 0x86;
 const ID_CODEC_PRIVATE: u32 = 0x63A2;
 const ID_VIDEO: u32 = 0xE0;
+const ID_FLAG_INTERLACED: u32 = 0x9A;
 const ID_PIXEL_WIDTH: u32 = 0xB0;
 const ID_PIXEL_HEIGHT: u32 = 0xBA;
 const ID_COLOUR: u32 = 0x55B0;
@@ -46,6 +47,11 @@ const ID_COLOUR_RANGE: u32 = 0x55B9;
 const ID_TRANSFER_CHARS: u32 = 0x55BA;
 const ID_PRIMARIES: u32 = 0x55BB;
 const ID_MAX_CLL: u32 = 0x55BC;
+
+const ID_ATTACHMENTS: u32 = 0x1941A469;
+const ID_ATTACHED_FILE: u32 = 0x61A7;
+const ID_FILE_MIME_TYPE: u32 = 0x4660;
+const ID_FILE_DATA: u32 = 0x465C;
 
 const ID_CHAPTERS: u32 = 0x1043A770;
 const ID_EDITION_ENTRY: u32 = 0x45B9;
@@ -100,6 +106,7 @@ struct ParsedTrack {
     codec_private: Vec<u8>,
     pixel_width: u32,
     pixel_height: u32,
+    interlaced: bool,
     color: ColorInfo,
     sampling_freq: f64,
     out_sampling_freq: Option<f64>,
@@ -198,12 +205,14 @@ impl<R: Read + Seek + Send> MkvDemuxer<R> {
         let mut parsed_tracks: Vec<ParsedTrack> = Vec::new();
         let mut raw_cues: Vec<(u64, u32, u64)> = Vec::new();
         let mut chapters: Vec<ChapterInfo> = Vec::new();
+        let mut cover_art: Option<Vec<u8>> = None;
         let mut seek_targets: Vec<(u32, u64)> = Vec::new();
         let mut first_cluster_offset: Option<u64> = None;
         let mut saw_info = false;
         let mut saw_tracks = false;
         let mut saw_cues = false;
         let mut saw_chapters = false;
+        let mut saw_attachments = false;
 
         let mut pos = segment_data_start;
         while pos < segment_end {
@@ -245,6 +254,10 @@ impl<R: Read + Seek + Send> MkvDemuxer<R> {
                     let _ = parse_chapters(&mut reader, ds, end, &mut chapters);
                     saw_chapters = true;
                 }
+                ID_ATTACHMENTS => {
+                    let _ = parse_attachments(&mut reader, ds, end, &mut cover_art);
+                    saw_attachments = true;
+                }
                 _ => {}
             }
             if end <= pos {
@@ -268,6 +281,7 @@ impl<R: Read + Seek + Send> MkvDemuxer<R> {
                 ID_TRACKS => !saw_tracks,
                 ID_CUES => !saw_cues,
                 ID_CHAPTERS => !saw_chapters,
+                ID_ATTACHMENTS => !saw_attachments,
                 _ => false,
             };
             if !need {
@@ -319,6 +333,11 @@ impl<R: Read + Seek + Send> MkvDemuxer<R> {
                 ID_CHAPTERS if !saw_chapters => {
                     if parse_chapters(&mut reader, ds, end, &mut chapters).is_ok() {
                         saw_chapters = true;
+                    }
+                }
+                ID_ATTACHMENTS if !saw_attachments => {
+                    if parse_attachments(&mut reader, ds, end, &mut cover_art).is_ok() {
+                        saw_attachments = true;
                     }
                 }
                 _ => {}
@@ -374,6 +393,7 @@ impl<R: Read + Seek + Send> MkvDemuxer<R> {
                         extradata,
                         color: pt.color,
                         rotation_deg: 0,
+                        interlaced: pt.interlaced,
                         language,
                         name: pt.name,
                     });
@@ -440,6 +460,7 @@ impl<R: Read + Seek + Send> MkvDemuxer<R> {
             audio_tracks,
             subtitle_tracks,
             chapters,
+            cover_art,
         };
 
         reader.seek(SeekFrom::Start(first_cluster_offset))?;
@@ -1225,6 +1246,7 @@ fn parse_video_elem<R: Read + Seek>(
         };
         let eend = size.map(|s| (ds + s).min(end)).unwrap_or(end);
         match id {
+            ID_FLAG_INTERLACED => pt.interlaced = read_uint(r, ds, eend)? == 1,
             ID_PIXEL_WIDTH => pt.pixel_width = read_uint(r, ds, eend)? as u32,
             ID_PIXEL_HEIGHT => pt.pixel_height = read_uint(r, ds, eend)? as u32,
             ID_COLOUR => parse_colour_elem(r, ds, eend, pt)?,
@@ -1462,6 +1484,7 @@ fn map_mkv_audio_codec(
     match codec_id {
         "A_AC3" => (AudioCodec::Ac3, private.to_vec(), 0, 0),
         "A_EAC3" => (AudioCodec::Eac3, private.to_vec(), 0, 0),
+        "A_DTS" | "A_DTS/EXPRESS" | "A_DTS/LOSSLESS" => (AudioCodec::Dts, private.to_vec(), 0, 0),
         "A_OPUS" => (AudioCodec::Opus, private.to_vec(), 0, 0),
         "A_VORBIS" => (AudioCodec::Vorbis, private.to_vec(), 0, 0),
         "A_MPEG/L3" => (AudioCodec::Mp3, private.to_vec(), 0, 0),
@@ -1660,6 +1683,60 @@ fn parse_chapter_atom<R: Read + Seek>(
             end_ns,
             title: title.unwrap_or_else(|| format!("Chapter {idx}")),
         });
+    }
+    Ok(())
+}
+
+fn parse_attachments<R: Read + Seek>(
+    r: &mut R,
+    start: u64,
+    end: u64,
+    cover_art: &mut Option<Vec<u8>>,
+) -> Result<()> {
+    let mut pos = start;
+    while pos < end && cover_art.is_none() {
+        r.seek(SeekFrom::Start(pos))?;
+        let Some((id, size, ds)) = read_element_header(r, end)? else {
+            break;
+        };
+        let eend = size.map(|s| (ds + s).min(end)).unwrap_or(end);
+        if id == ID_ATTACHED_FILE {
+            let mut mime = String::new();
+            let mut data_span: Option<(u64, u64)> = None;
+            let mut apos = ds;
+            while apos < eend {
+                r.seek(SeekFrom::Start(apos))?;
+                let Some((aid, asize, ads)) = read_element_header(r, eend)? else {
+                    break;
+                };
+                let aend = asize.map(|s| (ads + s).min(eend)).unwrap_or(eend);
+                match aid {
+                    ID_FILE_MIME_TYPE => mime = read_string(r, ads, aend)?,
+                    ID_FILE_DATA => data_span = Some((ads, aend)),
+                    _ => {}
+                }
+                if aend <= apos {
+                    break;
+                }
+                apos = aend;
+            }
+            let lower = mime.to_ascii_lowercase();
+            if (lower == "image/jpeg" || lower == "image/jpg" || lower == "image/png")
+                && data_span.is_some()
+            {
+                let (d_start, d_end) = data_span.unwrap();
+                let len = (d_end - d_start) as usize;
+                if len > 16 && len <= 16 * 1024 * 1024 {
+                    if let Ok(bytes) = super::read_exact_at(r, d_start, len) {
+                        *cover_art = Some(bytes);
+                    }
+                }
+            }
+        }
+        if eend <= pos {
+            break;
+        }
+        pos = eend;
     }
     Ok(())
 }

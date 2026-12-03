@@ -170,6 +170,7 @@ impl AsfDemuxer {
                 extradata: vs.extra_data.clone(),
                 color: crate::demux::ColorInfo::default(),
                 rotation_deg: 0,
+                interlaced: false,
                 language: None,
                 name: None,
             });
@@ -217,6 +218,7 @@ impl AsfDemuxer {
             audio_tracks,
             subtitle_tracks: Vec::new(),
             chapters: Vec::new(),
+            cover_art: None,
         };
 
         Ok(Self {

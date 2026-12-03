@@ -261,6 +261,7 @@ impl<R: Read + Seek> TsDemuxer<R> {
                         extradata: Vec::new(),
                         color,
                         rotation_deg: 0,
+                        interlaced: false,
                         language: t.language.clone(),
                         name: None,
                     });
@@ -307,6 +308,7 @@ impl<R: Read + Seek> TsDemuxer<R> {
             audio_tracks,
             subtitle_tracks,
             chapters: Vec::new(),
+            cover_art: None,
         };
 
         Ok(Self {
@@ -723,6 +725,7 @@ fn parse_pmt(sec: &[u8]) -> Vec<(u16, StreamKind, Option<String>)> {
             0x04 => Some(StreamKind::Audio(AudioCodec::Mp3)),
             0x80 => Some(StreamKind::Audio(AudioCodec::BlurayLpcm)),
             0x81 => Some(StreamKind::Audio(AudioCodec::Ac3)),
+            0x82 | 0x85 | 0x86 => Some(StreamKind::Audio(AudioCodec::Dts)),
             0x84 | 0x87 => Some(StreamKind::Audio(AudioCodec::Eac3)),
             0x90 => Some(StreamKind::Subtitle(SubtitleCodec::Pgs)),
             0x06 => detect_private_stream_kind(descs),
@@ -771,6 +774,9 @@ fn detect_private_stream_kind(descs: &[u8]) -> Option<StreamKind> {
             0x05 if len >= 4 => match &body[..4] {
                 b"AC-3" => return Some(StreamKind::Audio(AudioCodec::Ac3)),
                 b"EAC3" => return Some(StreamKind::Audio(AudioCodec::Eac3)),
+                b"DTS " | b"DTS1" | b"DTS2" | b"DTS3" => {
+                    return Some(StreamKind::Audio(AudioCodec::Dts));
+                }
                 b"Opus" => return Some(StreamKind::Audio(AudioCodec::Opus)),
                 b"HDMV" => {}
                 _ => {}

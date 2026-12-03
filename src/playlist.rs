@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 const VIDEO_EXTS: &[&str] = &[
     "mp4", "m4v", "mov", "mkv", "webm", "wmv", "asf", "ts", "m2ts", "mts", "mpg", "mpeg", "vob",
     "avi", "flv", "ivf", "wav", "flac", "mp3", "ogg", "oga", "opus", "m4a", "aac", "ac3", "eac3",
-    "wma",
+    "dts", "wma",
 ];
 const PLAYLIST_EXTS: &[&str] = &["m3u", "m3u8"];
 

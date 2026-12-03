@@ -52,6 +52,7 @@ pub fn create_audio_decoder(track: &AudioTrackInfo) -> Result<Box<dyn AudioDecod
             Ok(Box::new(WmaAudioDecoder::new(track)?))
         }
         AudioCodec::Ac3 | AudioCodec::Eac3 => Ok(Box::new(Ac3AudioDecoder::new(track)?)),
+        AudioCodec::Dts => Ok(Box::new(DtsAudioDecoder::new(track))),
         AudioCodec::PcmSignedBe { bits } => Ok(Box::new(PcmBeAudioDecoder {
             bits: bits.max(16),
             sample_rate: track.sample_rate.max(8000),
@@ -401,6 +402,197 @@ impl AudioDecoder for Ac3AudioDecoder {
 
     fn codec_name(&self) -> String {
         self.label.clone()
+    }
+}
+
+// ============================================================================
+// Pure-Rust DTS Core 5.1 Audio Decoder (`oxideav-dts`, ETSI TS 102 114)
+// ============================================================================
+
+struct DtsAudioDecoder {
+    stream: Option<oxideav_dts::CoreStreamDecoder>,
+    sample_rate: u32,
+    channels: u16,
+}
+
+impl DtsAudioDecoder {
+    fn new(track: &AudioTrackInfo) -> Self {
+        Self {
+            stream: None,
+            sample_rate: track.sample_rate.max(48_000),
+            channels: track.channels.max(2),
+        }
+    }
+}
+
+impl AudioDecoder for DtsAudioDecoder {
+    fn decode(&mut self, packet: &Packet) -> Result<Option<AudioChunk>> {
+        let data = &packet.data;
+        if data.len() < 16 {
+            return Ok(None);
+        }
+
+        let mut samples = Vec::new();
+        let mut out_channels = self.channels;
+        let mut pos = 0usize;
+
+        while pos + 16 <= data.len() {
+            let Some(sync_match) = oxideav_dts::find_next_sync(data, pos) else {
+                break;
+            };
+            let slice = &data[sync_match.offset..];
+            let (frame_bytes, advance) = match sync_match.encoding {
+                oxideav_dts::SyncWordEncoding::RawBigEndian => {
+                    let Ok(hdr) = oxideav_dts::parse_frame_header(slice) else {
+                        pos = sync_match.offset + 4;
+                        continue;
+                    };
+                    let fsz = hdr.frame_size_bytes as usize;
+                    if fsz < 16 || fsz > slice.len() {
+                        break;
+                    }
+                    (slice[..fsz].to_vec(), fsz)
+                }
+                oxideav_dts::SyncWordEncoding::RawLittleEndian => {
+                    let mut swapped = slice.to_vec();
+                    for pair in swapped.chunks_exact_mut(2) {
+                        pair.swap(0, 1);
+                    }
+                    let Ok(hdr) = oxideav_dts::parse_frame_header(&swapped) else {
+                        pos = sync_match.offset + 4;
+                        continue;
+                    };
+                    let fsz = hdr.frame_size_bytes as usize;
+                    if fsz < 16 || fsz > swapped.len() {
+                        break;
+                    }
+                    swapped.truncate(fsz);
+                    (swapped, fsz)
+                }
+                oxideav_dts::SyncWordEncoding::FourteenBitBigEndian
+                | oxideav_dts::SyncWordEncoding::FourteenBitLittleEndian => {
+                    let Some(order) = oxideav_dts::FourteenBitByteOrder::from_sync(sync_match.encoding)
+                    else {
+                        break;
+                    };
+                    let Ok(unpacked) = oxideav_dts::unpack_14bit_to_16bit(slice, order) else {
+                        pos = sync_match.offset + 4;
+                        continue;
+                    };
+                    let Ok(hdr) = oxideav_dts::parse_frame_header(&unpacked) else {
+                        pos = sync_match.offset + 4;
+                        continue;
+                    };
+                    let fsz = hdr.frame_size_bytes as usize;
+                    if fsz < 16 || fsz > unpacked.len() {
+                        break;
+                    }
+                    let raw_adv =
+                        (hdr.frame_size_container_bytes(sync_match.encoding) as usize).min(slice.len());
+                    (unpacked[..fsz].to_vec(), raw_adv)
+                }
+                _ => break,
+            };
+
+            let Ok(hdr) = oxideav_dts::parse_frame_header(&frame_bytes) else {
+                pos = sync_match.offset + advance.max(4);
+                continue;
+            };
+            if let Some(sr) = hdr.sample_rate_hz() {
+                self.sample_rate = sr;
+            }
+            let prim_ch = hdr.channel_count().unwrap_or(2) as usize;
+
+            let mut dec = match self.stream.take() {
+                Some(s) if s.channel_count() == prim_ch => s,
+                _ => oxideav_dts::CoreStreamDecoder::new(prim_ch),
+            };
+            let decoded = dec.decode_frame(&frame_bytes, &hdr);
+            let lfe = dec.take_last_lfe_pcm();
+            self.stream = Some(dec);
+
+            if let Ok(mut planes) = decoded {
+                let has_lfe = !lfe.is_empty();
+                if has_lfe {
+                    planes.push(lfe);
+                }
+                let n_samples = planes.first().map_or(0, Vec::len);
+                let inv_scale = 1.0f32 / (hdr.output_r_scale().unwrap_or(32768.0) as f32);
+
+                // Remap DTS channel ordering (C, L, R, Ls, Rs, [LFE]) to SMPTE (L, R, C, LFE, Ls, Rs)
+                let total_ch = planes.len();
+                match (prim_ch, has_lfe) {
+                    (5, true) if total_ch == 6 => {
+                        // DTS 5.1: [0]=C, [1]=L, [2]=R, [3]=Ls, [4]=Rs, [5]=LFE
+                        out_channels = 6;
+                        samples.reserve(n_samples * 6);
+                        for i in 0..n_samples {
+                            samples.push(planes[1][i] as f32 * inv_scale); // FL
+                            samples.push(planes[2][i] as f32 * inv_scale); // FR
+                            samples.push(planes[0][i] as f32 * inv_scale); // FC
+                            samples.push(planes[5][i] as f32 * inv_scale); // LFE
+                            samples.push(planes[3][i] as f32 * inv_scale); // BL
+                            samples.push(planes[4][i] as f32 * inv_scale); // BR
+                        }
+                    }
+                    (5, false) if total_ch == 5 => {
+                        // DTS 5.0: [0]=C, [1]=L, [2]=R, [3]=Ls, [4]=Rs
+                        out_channels = 6;
+                        samples.reserve(n_samples * 6);
+                        for i in 0..n_samples {
+                            samples.push(planes[1][i] as f32 * inv_scale);
+                            samples.push(planes[2][i] as f32 * inv_scale);
+                            samples.push(planes[0][i] as f32 * inv_scale);
+                            samples.push(0.0);
+                            samples.push(planes[3][i] as f32 * inv_scale);
+                            samples.push(planes[4][i] as f32 * inv_scale);
+                        }
+                    }
+                    (3, _) if total_ch >= 3 => {
+                        // DTS 3.0 ([0]=C, [1]=L, [2]=R) -> stereo mix
+                        out_channels = 2;
+                        samples.reserve(n_samples * 2);
+                        for i in 0..n_samples {
+                            let c = planes[0][i] as f32 * inv_scale * 0.707;
+                            let l = planes[1][i] as f32 * inv_scale;
+                            let r = planes[2][i] as f32 * inv_scale;
+                            samples.push((l + c).clamp(-1.0, 1.0));
+                            samples.push((r + c).clamp(-1.0, 1.0));
+                        }
+                    }
+                    _ => {
+                        out_channels = total_ch.max(1) as u16;
+                        samples.reserve(n_samples * total_ch);
+                        for i in 0..n_samples {
+                            for p in &planes {
+                                samples.push(p.get(i).copied().unwrap_or(0) as f32 * inv_scale);
+                            }
+                        }
+                    }
+                }
+            }
+            pos = sync_match.offset + advance.max(4);
+        }
+
+        self.channels = out_channels;
+        if samples.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(AudioChunk {
+                pts_ns: packet.pts_ns,
+                sample_rate: self.sample_rate,
+                channels: out_channels.max(1),
+                samples,
+            }))
+        }
+    }
+
+    fn reset(&mut self) {
+        self.stream = None;
+    }
+
+    fn codec_name(&self) -> String {
+        "Pure-Rust (DTS Core)".to_string()
     }
 }
 

@@ -90,6 +90,7 @@ pub enum AudioCodec {
     Aac,
     Ac3,
     Eac3,
+    Dts,
     Opus,
     Vorbis,
     Mp3,
@@ -116,6 +117,7 @@ impl std::fmt::Display for AudioCodec {
             Self::Aac => write!(f, "AAC"),
             Self::Ac3 => write!(f, "AC-3"),
             Self::Eac3 => write!(f, "E-AC-3"),
+            Self::Dts => write!(f, "DTS"),
             Self::Opus => write!(f, "Opus"),
             Self::Vorbis => write!(f, "Vorbis"),
             Self::Mp3 => write!(f, "MP3"),
@@ -271,6 +273,8 @@ pub struct VideoTrackInfo {
     pub color: ColorInfo,
     /// Clockwise display rotation in degrees (0, 90, 180, 270) from container matrix.
     pub rotation_deg: u16,
+    /// True if container or bitstream metadata marks the video stream as interlaced.
+    pub interlaced: bool,
     pub language: Option<String>,
     pub name: Option<String>,
 }
@@ -326,6 +330,8 @@ pub struct MediaInfo {
     pub audio_tracks: Vec<AudioTrackInfo>,
     pub subtitle_tracks: Vec<SubtitleTrackInfo>,
     pub chapters: Vec<ChapterInfo>,
+    /// Optional embedded cover art (raw JPEG or PNG bytes).
+    pub cover_art: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone)]
@@ -411,6 +417,14 @@ pub fn sniff_container(path: &Path) -> Result<ContainerFormat> {
     if n >= 3 && &header[0..3] == b"ID3" {
         return Ok(ContainerFormat::Audio);
     }
+    if n >= 4
+        && (header[0..4] == [0x7F, 0xFE, 0x80, 0x01]
+            || header[0..4] == [0xFE, 0x7F, 0x01, 0x80]
+            || header[0..4] == [0x1F, 0xFF, 0xE8, 0x00]
+            || header[0..4] == [0xFF, 0x1F, 0x00, 0xE8])
+    {
+        return Ok(ContainerFormat::Audio);
+    }
     if n >= 2 && header[0] == 0x0B && header[1] == 0x77 {
         return Ok(ContainerFormat::Audio);
     }
@@ -431,7 +445,7 @@ pub fn sniff_container(path: &Path) -> Result<ContainerFormat> {
         Some("avi") => Ok(ContainerFormat::Avi),
         Some("flv") => Ok(ContainerFormat::Flv),
         Some("ivf") => Ok(ContainerFormat::Ivf),
-        Some("wav" | "flac" | "mp3" | "ogg" | "oga" | "opus" | "aac" | "ac3" | "eac3") => {
+        Some("wav" | "flac" | "mp3" | "ogg" | "oga" | "opus" | "aac" | "ac3" | "eac3" | "dts") => {
             Ok(ContainerFormat::Audio)
         }
         _ => bail!("unrecognized container format for {}", path.display()),

@@ -116,12 +116,14 @@ impl<R: Read + Seek> IvfDemuxer<R> {
                 extradata: Vec::new(),
                 color: ColorInfo::default(),
                 rotation_deg: 0,
+                interlaced: false,
                 language: None,
                 name: None,
             }],
             audio_tracks: Vec::new(),
             subtitle_tracks: Vec::new(),
             chapters: Vec::new(),
+            cover_art: None,
         };
 
         Ok(Self {

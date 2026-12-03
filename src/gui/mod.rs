@@ -103,9 +103,13 @@ struct RustyMediaApp {
     state: AppState,
     platform: PlatformBridge,
     pgs_tex: Option<(u64, egui::TextureHandle)>,
+    cover_tex: Option<egui::TextureHandle>,
+    cover_art_url: Option<String>,
+    cover_art_dirty: bool,
     aspect_mode: AspectMode,
     manual_rotation_deg: u16,
     hq_scaling: bool,
+    deinterlace: bool,
     video_eq: VideoEq,
     pending_screenshot: Option<PathBuf>,
     screenshot_result: Arc<Mutex<Option<Result<String, String>>>>,
@@ -165,9 +169,13 @@ impl RustyMediaApp {
             state: saved_state,
             platform: PlatformBridge::start(move || wake_ctx.request_repaint()),
             pgs_tex: None,
+            cover_tex: None,
+            cover_art_url: None,
+            cover_art_dirty: false,
             aspect_mode: AspectMode::Fit,
             manual_rotation_deg: 0,
             hq_scaling,
+            deinterlace: false,
             video_eq: VideoEq::default(),
             pending_screenshot: None,
             screenshot_result: Arc::new(Mutex::new(None)),
@@ -316,6 +324,11 @@ impl RustyMediaApp {
 
                 let title = p.info.title.clone();
                 let dur = p.info.duration.map(|d| d.as_secs_f64());
+                self.deinterlace = p.info.video_tracks.first().is_some_and(|v| v.interlaced);
+                self.cover_art_url =
+                    crate::platform::write_cover_art_temp(p.info.cover_art.as_deref());
+                self.cover_tex = None;
+                self.cover_art_dirty = p.info.cover_art.is_some();
                 self.playlist.set_current(idx);
                 self.playlist
                     .update_current_metadata(title.as_deref(), dur);
@@ -370,7 +383,7 @@ impl RustyMediaApp {
                 &[
                     "mp4", "m4v", "mov", "mkv", "webm", "wmv", "asf", "ts", "m2ts", "mts", "mpg",
                     "mpeg", "vob", "avi", "flv", "ivf", "wav", "flac", "mp3", "ogg", "oga", "opus",
-                    "m4a", "aac", "ac3", "eac3", "wma", "m3u", "m3u8",
+                    "m4a", "aac", "ac3", "eac3", "dts", "wma", "m3u", "m3u8",
                 ],
             )
             .add_filter("All Files", &["*"])
@@ -781,6 +794,14 @@ impl RustyMediaApp {
                         self.toast(format!("{s:.2}×"));
                     }
                 }
+                Key::D => {
+                    self.deinterlace = !self.deinterlace;
+                    self.toast(if self.deinterlace {
+                        "Deinterlace: On"
+                    } else {
+                        "Deinterlace: Off"
+                    });
+                }
                 Key::L => {
                     self.playlist.repeat = self.playlist.repeat.next();
                     self.toast(self.playlist.repeat.label());
@@ -942,6 +963,7 @@ impl eframe::App for RustyMediaApp {
                 PlaybackSnapshot {
                     status: if p.is_paused() { "Paused" } else { "Playing" },
                     title,
+                    art_url: self.cover_art_url.clone(),
                     duration_us: (p.duration_secs() * 1e6) as i64,
                     position_us: (p.position_secs() * 1e6) as i64,
                     volume: if p.is_muted() { 0.0 } else { p.volume() as f64 },
@@ -1217,29 +1239,81 @@ impl RustyMediaApp {
     }
 
     fn draw_video_canvas(&mut self, ui: &mut egui::Ui, bounds: Rect) -> Rect {
+        if self.cover_art_dirty {
+            self.cover_art_dirty = false;
+            if let Some(bytes) = self
+                .player
+                .as_ref()
+                .and_then(|p| p.info.cover_art.as_deref())
+            {
+                if let Ok(img) = image::load_from_memory(bytes) {
+                    let resized = if img.width() > 512 || img.height() > 512 {
+                        img.resize(512, 512, image::imageops::FilterType::Triangle)
+                    } else {
+                        img
+                    };
+                    let rgba = resized.to_rgba8();
+                    let size = [rgba.width() as usize, rgba.height() as usize];
+                    let color_img = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                    self.cover_tex = Some(ui.ctx().load_texture(
+                        "cover_art",
+                        color_img,
+                        egui::TextureOptions::LINEAR,
+                    ));
+                }
+            }
+        }
         let Some(ref player) = self.player else {
             return bounds;
         };
         if player.info.video_tracks.is_empty() {
-            // Minimal monochrome audio-only canvas
+            // Minimal monochrome audio-only canvas (with embedded cover art when present)
             let p = ui.painter();
             let c = bounds.center();
-            p.circle_stroke(
-                Pos2::new(c.x, c.y - 34.0),
-                24.0,
-                Stroke::new(1.4, Color32::from_rgb(76, 76, 76)),
-            );
-            // Simple vector musical note
-            let nc = Pos2::new(c.x, c.y - 34.0);
-            p.circle_filled(Pos2::new(nc.x - 4.0, nc.y + 6.0), 4.0, FG_PRIMARY);
-            p.line_segment(
-                [Pos2::new(nc.x - 0.5, nc.y + 5.0), Pos2::new(nc.x - 0.5, nc.y - 9.0)],
-                Stroke::new(1.6, FG_PRIMARY),
-            );
-            p.line_segment(
-                [Pos2::new(nc.x - 0.5, nc.y - 9.0), Pos2::new(nc.x + 7.5, nc.y - 6.0)],
-                Stroke::new(2.0, FG_PRIMARY),
-            );
+            let title_y = if let Some(ref tex) = self.cover_tex {
+                let sz = tex.resolution_vec2();
+                let aspect = sz.x / sz.y.max(1.0);
+                let max_dim = (bounds.height() * 0.45).clamp(140.0, 260.0);
+                let (w, h) = if aspect >= 1.0 {
+                    (max_dim, max_dim / aspect)
+                } else {
+                    (max_dim * aspect, max_dim)
+                };
+                let art_rect = Rect::from_center_size(
+                    Pos2::new(c.x, c.y - 38.0),
+                    Vec2::new(w, h),
+                );
+                p.image(
+                    tex.id(),
+                    art_rect,
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+                p.rect_stroke(
+                    art_rect,
+                    CornerRadius::ZERO,
+                    Stroke::new(1.0, BORDER_SUBTLE),
+                    egui::StrokeKind::Outside,
+                );
+                art_rect.max.y + 18.0
+            } else {
+                p.circle_stroke(
+                    Pos2::new(c.x, c.y - 34.0),
+                    24.0,
+                    Stroke::new(1.4, Color32::from_rgb(76, 76, 76)),
+                );
+                let nc = Pos2::new(c.x, c.y - 34.0);
+                p.circle_filled(Pos2::new(nc.x - 4.0, nc.y + 6.0), 4.0, FG_PRIMARY);
+                p.line_segment(
+                    [Pos2::new(nc.x - 0.5, nc.y + 5.0), Pos2::new(nc.x - 0.5, nc.y - 9.0)],
+                    Stroke::new(1.6, FG_PRIMARY),
+                );
+                p.line_segment(
+                    [Pos2::new(nc.x - 0.5, nc.y - 9.0), Pos2::new(nc.x + 7.5, nc.y - 6.0)],
+                    Stroke::new(2.0, FG_PRIMARY),
+                );
+                c.y + 8.0
+            };
 
             let title = player
                 .info
@@ -1256,7 +1330,7 @@ impl RustyMediaApp {
                         .to_string()
                 });
             p.text(
-                Pos2::new(c.x, c.y + 8.0),
+                Pos2::new(c.x, title_y),
                 Align2::CENTER_TOP,
                 truncate_str(&title, 60),
                 FontId::proportional(16.0),
@@ -1270,7 +1344,7 @@ impl RustyMediaApp {
                     at.channels
                 );
                 p.text(
-                    Pos2::new(c.x, c.y + 34.0),
+                    Pos2::new(c.x, title_y + 26.0),
                     Align2::CENTER_TOP,
                     meta,
                     FontId::monospace(11.5),
@@ -1321,6 +1395,7 @@ impl RustyMediaApp {
         let frame_arc = Arc::clone(frame);
         let color = player.video_color();
         let hq_scale = self.hq_scaling;
+        let deinterlace = self.deinterlace;
         let video_eq = self.video_eq;
         let screenshot_path = self.pending_screenshot.take();
         let screenshot_result = Arc::clone(&self.screenshot_result);
@@ -1332,7 +1407,7 @@ impl RustyMediaApp {
                 if let Ok(mut guard) = gl_renderer.lock() {
                     if let Some(ref mut renderer) = *guard {
                         renderer.upload_if_needed(gl, &frame_arc, color, generation);
-                        renderer.paint(gl, hq_scale, rotation_deg, video_eq);
+                        renderer.paint(gl, hq_scale, rotation_deg, video_eq, deinterlace);
                         if let Some(ref path) = screenshot_path {
                             let vp = info.viewport_in_pixels();
                             let res = video_gl::capture_viewport_png(
@@ -2315,8 +2390,9 @@ impl RustyMediaApp {
                         });
 
                         ui.add_space(4.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.checkbox(&mut self.hq_scaling, "Bicubic");
+                            ui.checkbox(&mut self.deinterlace, "Deinterlace");
                             let mut night = p.night_mode();
                             if ui.checkbox(&mut night, "Night mode").changed() {
                                 p.set_night_mode(night);

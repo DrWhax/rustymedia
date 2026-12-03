@@ -140,19 +140,21 @@ fn run_probe(path: &Path) -> Result<()> {
     println!("Video tracks ({}):", info.video_tracks.len());
     for v in &info.video_tracks {
         let hdr = if v.color.is_hdr() { " HDR" } else { "" };
+        let ilace = if v.interlaced { " interlaced" } else { "" };
         let rot = if v.rotation_deg != 0 {
             format!(" rot={}°", v.rotation_deg)
         } else {
             String::new()
         };
         println!(
-            "  [id={}] {} {}x{} fps={:?}{}{} extradata={}B",
+            "  [id={}] {} {}x{} fps={:?}{}{}{} extradata={}B",
             v.id,
             v.codec,
             v.width,
             v.height,
             v.fps.map(|f| (f * 100.0).round() / 100.0),
             hdr,
+            ilace,
             rot,
             v.extradata.len()
         );
@@ -179,6 +181,9 @@ fn run_probe(path: &Path) -> Result<()> {
             s.name,
             s.extradata.len()
         );
+    }
+    if let Some(ref art) = info.cover_art {
+        println!("Cover art : {} bytes", art.len());
     }
     if !info.chapters.is_empty() {
         println!("Chapters ({}):", info.chapters.len());

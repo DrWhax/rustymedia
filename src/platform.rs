@@ -24,6 +24,7 @@ pub enum PlatformCmd {
 pub struct PlaybackSnapshot {
     pub status: &'static str, // "Playing" | "Paused" | "Stopped"
     pub title: String,
+    pub art_url: Option<String>,
     pub duration_us: i64,
     pub position_us: i64,
     pub volume: f64,
@@ -38,6 +39,7 @@ impl Default for PlaybackSnapshot {
         Self {
             status: "Stopped",
             title: String::new(),
+            art_url: None,
             duration_us: 0,
             position_us: 0,
             volume: 1.0,
@@ -46,6 +48,31 @@ impl Default for PlaybackSnapshot {
             can_prev: false,
             can_seek: false,
         }
+    }
+}
+
+/// Writes embedded cover art to `$XDG_RUNTIME_DIR/rustymedia-cover.{jpg,png}` for MPRIS2 `mpris:artUrl`.
+pub fn write_cover_art_temp(bytes: Option<&[u8]>) -> Option<String> {
+    let dir = std::env::var("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir());
+    let jpg_path = dir.join("rustymedia-cover.jpg");
+    let png_path = dir.join("rustymedia-cover.png");
+    let _ = std::fs::remove_file(&jpg_path);
+    let _ = std::fs::remove_file(&png_path);
+    let data = bytes?;
+    if data.len() < 16 {
+        return None;
+    }
+    let target = if data.starts_with(&[0x89, b'P', b'N', b'G']) {
+        png_path
+    } else {
+        jpg_path
+    };
+    if std::fs::write(&target, data).is_ok() {
+        Some(format!("file://{}", target.display()))
+    } else {
+        None
     }
 }
 
@@ -255,6 +282,7 @@ mod linux_dbus {
         pub fn update_state(&mut self, snap: PlaybackSnapshot) {
             let meta_changed = snap.status != self.last_sent.status
                 || snap.title != self.last_sent.title
+                || snap.art_url != self.last_sent.art_url
                 || snap.duration_us != self.last_sent.duration_us
                 || (snap.volume - self.last_sent.volume).abs() > 0.01
                 || snap.can_next != self.last_sent.can_next
@@ -283,6 +311,7 @@ mod linux_dbus {
             if let Some(p) = self.owned_socket.take() {
                 let _ = std::fs::remove_file(p);
             }
+            let _ = super::write_cover_art_temp(None);
         }
     }
 
@@ -666,6 +695,11 @@ mod linux_dbus {
                     if !snap.title.is_empty() {
                         w.write_dict_entry("xesam:title", |w| {
                             w.write_variant_str(&snap.title);
+                        });
+                    }
+                    if let Some(ref art_url) = snap.art_url {
+                        w.write_dict_entry("mpris:artUrl", |w| {
+                            w.write_variant_str(art_url);
                         });
                     }
                 }

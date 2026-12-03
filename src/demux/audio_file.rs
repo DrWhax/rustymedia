@@ -38,6 +38,13 @@ impl<R: Read + Seek> AudioFileDemuxer<R> {
             Self::open_flac(reader, file_len)
         } else if n >= 4 && &head[0..4] == b"OggS" {
             Self::open_ogg(reader, file_len)
+        } else if n >= 4
+            && (head[0..4] == [0x7F, 0xFE, 0x80, 0x01]
+                || head[0..4] == [0xFE, 0x7F, 0x01, 0x80]
+                || head[0..4] == [0x1F, 0xFF, 0xE8, 0x00]
+                || head[0..4] == [0xFF, 0x1F, 0x00, 0xE8])
+        {
+            Self::open_dts(reader, file_len)
         } else if n >= 2 && head[0] == 0x0B && head[1] == 0x77 {
             Self::open_ac3(reader, file_len)
         } else if n >= 3 && &head[0..3] == b"ID3" {
@@ -191,6 +198,7 @@ impl<R: Read + Seek> AudioFileDemuxer<R> {
             }],
             subtitle_tracks: Vec::new(),
             chapters: Vec::new(),
+            cover_art: None,
         };
 
         Ok(Self {
@@ -211,6 +219,7 @@ impl<R: Read + Seek> AudioFileDemuxer<R> {
         let mut total_samples = 0u64;
         let mut max_block_size = 4096u64;
         let mut title: Option<String> = None;
+        let mut cover_art: Option<Vec<u8>> = None;
 
         loop {
             if pos + 4 > file_len {
@@ -244,9 +253,16 @@ impl<R: Read + Seek> AudioFileDemuxer<R> {
                 streaminfo = body[..34].to_vec();
             } else if btype == 4 {
                 // VORBIS_COMMENT
-                if let Some(t) = parse_vorbis_comment_title(&body) {
-                    title = Some(t);
+                let (t, art) = parse_vorbis_comments(&body);
+                if t.is_some() {
+                    title = t;
                 }
+                if cover_art.is_none() && art.is_some() {
+                    cover_art = art;
+                }
+            } else if btype == 6 && cover_art.is_none() {
+                // FLAC PICTURE block
+                cover_art = parse_flac_picture_block(&body);
             }
             if is_last {
                 break;
@@ -337,6 +353,7 @@ impl<R: Read + Seek> AudioFileDemuxer<R> {
             }],
             subtitle_tracks: Vec::new(),
             chapters: Vec::new(),
+            cover_art,
         };
 
         Ok(Self {
@@ -350,19 +367,37 @@ impl<R: Read + Seek> AudioFileDemuxer<R> {
     fn open_mp3_or_aac(mut reader: R, file_len: u64) -> Result<Self> {
         let mut id3 = [0u8; 10];
         reader.read_exact(&mut id3)?;
+        let ver_major = id3[3];
         let tag_size = (((id3[6] & 0x7F) as u64) << 21)
             | (((id3[7] & 0x7F) as u64) << 14)
             | (((id3[8] & 0x7F) as u64) << 7)
             | ((id3[9] & 0x7F) as u64);
         let start = (10 + tag_size).min(file_len);
+        let (title, cover_art) = if tag_size > 0 && tag_size <= 16 * 1024 * 1024 {
+            let mut tag_bytes = vec![0u8; tag_size as usize];
+            if reader.read_exact(&mut tag_bytes).is_ok() {
+                parse_id3v2(&tag_bytes, ver_major)
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
         reader.seek(SeekFrom::Start(start))?;
         let mut probe = [0u8; 4];
         let _ = reader.read(&mut probe)?;
-        if probe[0] == 0xFF && (probe[1] & 0xF6) == 0xF0 {
-            Self::open_adts_aac(reader, file_len, start)
+        let mut demux = if probe[0] == 0xFF && (probe[1] & 0xF6) == 0xF0 {
+            Self::open_adts_aac(reader, file_len, start)?
         } else {
-            Self::open_mp3(reader, file_len, start)
+            Self::open_mp3(reader, file_len, start)?
+        };
+        if demux.info.title.is_none() {
+            demux.info.title = title;
         }
+        if demux.info.cover_art.is_none() {
+            demux.info.cover_art = cover_art;
+        }
+        Ok(demux)
     }
 
     fn open_mp3(mut reader: R, file_len: u64, start: u64) -> Result<Self> {
@@ -426,6 +461,7 @@ impl<R: Read + Seek> AudioFileDemuxer<R> {
             }],
             subtitle_tracks: Vec::new(),
             chapters: Vec::new(),
+            cover_art: None,
         };
 
         Ok(Self {
@@ -508,6 +544,104 @@ impl<R: Read + Seek> AudioFileDemuxer<R> {
             }],
             subtitle_tracks: Vec::new(),
             chapters: Vec::new(),
+            cover_art: None,
+        };
+
+        Ok(Self {
+            reader,
+            info,
+            packets,
+            cursor: 0,
+        })
+    }
+
+    fn open_dts(mut reader: R, file_len: u64) -> Result<Self> {
+        let mut raw = vec![0u8; file_len as usize];
+        reader.read_exact(&mut raw)?;
+
+        let mut packets = Vec::new();
+        let mut sample_rate = 48_000u32;
+        let mut channels = 6u16;
+        let mut pts_ns = 0i64;
+        let mut pos = 0usize;
+
+        while pos + 16 <= raw.len() {
+            let Some(m) = oxideav_dts::find_next_sync(&raw, pos) else {
+                break;
+            };
+            let slice = &raw[m.offset..];
+            let hdr_res = match m.encoding {
+                oxideav_dts::SyncWordEncoding::RawBigEndian => {
+                    oxideav_dts::parse_frame_header(slice)
+                        .map(|h| (h.frame_size_bytes as usize, h))
+                }
+                oxideav_dts::SyncWordEncoding::RawLittleEndian => {
+                    let mut tmp = slice[..slice.len().min(32)].to_vec();
+                    for p in tmp.chunks_exact_mut(2) {
+                        p.swap(0, 1);
+                    }
+                    oxideav_dts::parse_frame_header(&tmp)
+                        .map(|h| (h.frame_size_bytes as usize, h))
+                }
+                _ => {
+                    if let Some(ord) = oxideav_dts::FourteenBitByteOrder::from_sync(m.encoding) {
+                        oxideav_dts::unpack_14bit_to_16bit(&slice[..slice.len().min(64)], ord)
+                            .and_then(|u| oxideav_dts::parse_frame_header(&u))
+                            .map(|h| (h.frame_size_container_bytes(m.encoding) as usize, h))
+                    } else {
+                        break;
+                    }
+                }
+            };
+            let Ok((flen, hdr)) = hdr_res else {
+                pos = m.offset + 4;
+                continue;
+            };
+            if flen < 16 || m.offset + flen > raw.len() {
+                break;
+            }
+            if packets.is_empty() {
+                sample_rate = hdr.sample_rate_hz().unwrap_or(48_000);
+                let lfe = if hdr.lfe.is_present() { 1 } else { 0 };
+                channels = (hdr.channel_count().unwrap_or(2) as u16) + lfe;
+            }
+            let samples_per_frame = (hdr.blocks_per_frame as u64 + 1) * 32;
+            let dur_ns =
+                ((samples_per_frame as u128 * 1_000_000_000u128) / sample_rate as u128) as u64;
+            packets.push(AudioPacketEntry {
+                offset: m.offset as u64,
+                size: flen as u32,
+                pts_ns,
+                duration_ns: dur_ns,
+                inline: None,
+            });
+            pts_ns += dur_ns as i64;
+            pos = m.offset + flen;
+        }
+        if packets.is_empty() {
+            bail!("no valid DTS Core frames found");
+        }
+
+        let info = MediaInfo {
+            container: ContainerFormat::Audio,
+            duration: Some(Duration::from_nanos(pts_ns.max(0) as u64)),
+            title: None,
+            video_tracks: Vec::new(),
+            audio_tracks: vec![AudioTrackInfo {
+                id: 1,
+                codec: AudioCodec::Dts,
+                sample_rate,
+                channels,
+                bits_per_sample: 24,
+                block_align: 0,
+                bit_rate: 0,
+                extradata: Vec::new(),
+                language: None,
+                name: None,
+            }],
+            subtitle_tracks: Vec::new(),
+            chapters: Vec::new(),
+            cover_art: None,
         };
 
         Ok(Self {
@@ -616,6 +750,7 @@ impl<R: Read + Seek> AudioFileDemuxer<R> {
             }],
             subtitle_tracks: Vec::new(),
             chapters: Vec::new(),
+            cover_art: None,
         };
 
         Ok(Self {
@@ -691,22 +826,24 @@ impl<R: Read + Seek> AudioFileDemuxer<R> {
         }
 
         let first = &ogg_packets[0].0;
-        let (codec, sample_rate, channels, extradata, skip_headers, title) =
+        let (codec, sample_rate, channels, extradata, skip_headers, title, cover_art) =
             if first.starts_with(b"OpusHead") && first.len() >= 19 {
                 let ch = first[9] as u16;
-                let title = ogg_packets
+                let (title, art) = ogg_packets
                     .get(1)
                     .filter(|(p, _)| p.starts_with(b"OpusTags"))
-                    .and_then(|(p, _)| parse_vorbis_comment_title(&p[8..]));
-                (AudioCodec::Opus, 48_000u32, ch.max(1), first.clone(), 2usize, title)
+                    .map(|(p, _)| parse_vorbis_comments(&p[8..]))
+                    .unwrap_or((None, None));
+                (AudioCodec::Opus, 48_000u32, ch.max(1), first.clone(), 2usize, title, art)
             } else if first.starts_with(b"\x01vorbis") && first.len() >= 16 && ogg_packets.len() >= 3
             {
                 let ch = first[11] as u16;
                 let sr = u32::from_le_bytes([first[12], first[13], first[14], first[15]]);
-                let title = ogg_packets
+                let (title, art) = ogg_packets
                     .get(1)
                     .filter(|(p, _)| p.starts_with(b"\x03vorbis"))
-                    .and_then(|(p, _)| parse_vorbis_comment_title(&p[7..]));
+                    .map(|(p, _)| parse_vorbis_comments(&p[7..]))
+                    .unwrap_or((None, None));
                 // Pack 3 Vorbis headers using Matroska Xiph lacing (what Symphonia expects)
                 let mut extra = vec![2u8];
                 for hdr in [&ogg_packets[0].0, &ogg_packets[1].0] {
@@ -720,7 +857,7 @@ impl<R: Read + Seek> AudioFileDemuxer<R> {
                 extra.extend_from_slice(&ogg_packets[0].0);
                 extra.extend_from_slice(&ogg_packets[1].0);
                 extra.extend_from_slice(&ogg_packets[2].0);
-                (AudioCodec::Vorbis, sr.max(8000), ch.max(1), extra, 3usize, title)
+                (AudioCodec::Vorbis, sr.max(8000), ch.max(1), extra, 3usize, title, art)
             } else {
                 bail!("unsupported Ogg audio codec (expected Opus or Vorbis)");
             };
@@ -772,6 +909,7 @@ impl<R: Read + Seek> AudioFileDemuxer<R> {
             }],
             subtitle_tracks: Vec::new(),
             chapters: Vec::new(),
+            cover_art,
         };
 
         Ok(Self {
@@ -823,14 +961,16 @@ impl<R: Read + Seek + Send> Demuxer for AudioFileDemuxer<R> {
     }
 }
 
-fn parse_vorbis_comment_title(data: &[u8]) -> Option<String> {
+fn parse_vorbis_comments(data: &[u8]) -> (Option<String>, Option<Vec<u8>>) {
+    let mut title = None;
+    let mut cover = None;
     if data.len() < 8 {
-        return None;
+        return (title, cover);
     }
     let vendor_len = u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as usize;
     let mut pos = 4 + vendor_len;
     if pos + 4 > data.len() {
-        return None;
+        return (title, cover);
     }
     let count = u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
     pos += 4;
@@ -845,13 +985,160 @@ fn parse_vorbis_comment_title(data: &[u8]) -> Option<String> {
         }
         let s = String::from_utf8_lossy(&data[pos..pos + len]);
         if let Some((k, v)) = s.split_once('=') {
-            if k.eq_ignore_ascii_case("TITLE") && !v.trim().is_empty() {
-                return Some(v.trim().to_string());
+            if k.eq_ignore_ascii_case("TITLE") && title.is_none() && !v.trim().is_empty() {
+                title = Some(v.trim().to_string());
+            } else if k.eq_ignore_ascii_case("METADATA_BLOCK_PICTURE") && cover.is_none() {
+                if let Some(decoded) = decode_base64(v.trim().as_bytes()) {
+                    cover = parse_flac_picture_block(&decoded);
+                }
             }
         }
         pos += len;
     }
-    None
+    (title, cover)
+}
+
+fn parse_flac_picture_block(b: &[u8]) -> Option<Vec<u8>> {
+    // type(4) + mime_len(4) + mime + desc_len(4) + desc + w(4)+h(4)+depth(4)+colors(4) + data_len(4) + data
+    if b.len() < 32 {
+        return None;
+    }
+    let mime_len = u32::from_be_bytes([b[4], b[5], b[6], b[7]]) as usize;
+    let mut pos = 8usize.checked_add(mime_len)?;
+    if pos + 4 > b.len() {
+        return None;
+    }
+    let desc_len = u32::from_be_bytes([b[pos], b[pos + 1], b[pos + 2], b[pos + 3]]) as usize;
+    pos = pos.checked_add(4 + desc_len + 16)?;
+    if pos + 4 > b.len() {
+        return None;
+    }
+    let data_len = u32::from_be_bytes([b[pos], b[pos + 1], b[pos + 2], b[pos + 3]]) as usize;
+    pos += 4;
+    if data_len < 16 || data_len > 16 * 1024 * 1024 || pos + data_len > b.len() {
+        return None;
+    }
+    Some(b[pos..pos + data_len].to_vec())
+}
+
+fn parse_id3v2(tag: &[u8], ver_major: u8) -> (Option<String>, Option<Vec<u8>>) {
+    let mut title = None;
+    let mut cover = None;
+    if ver_major < 3 {
+        return (title, cover);
+    }
+    let mut pos = 0usize;
+    while pos + 10 <= tag.len() {
+        let fid = &tag[pos..pos + 4];
+        if fid[0] == 0 {
+            break;
+        }
+        let fsize = if ver_major >= 4 {
+            (((tag[pos + 4] & 0x7F) as usize) << 21)
+                | (((tag[pos + 5] & 0x7F) as usize) << 14)
+                | (((tag[pos + 6] & 0x7F) as usize) << 7)
+                | ((tag[pos + 7] & 0x7F) as usize)
+        } else {
+            u32::from_be_bytes([tag[pos + 4], tag[pos + 5], tag[pos + 6], tag[pos + 7]]) as usize
+        };
+        pos += 10;
+        if fsize == 0 || pos + fsize > tag.len() {
+            break;
+        }
+        let body = &tag[pos..pos + fsize];
+        pos += fsize;
+
+        if fid == b"TIT2" && title.is_none() && body.len() >= 2 {
+            let enc = body[0];
+            let txt = decode_id3_text(enc, &body[1..]);
+            let t = txt.trim_matches('\0').trim().to_string();
+            if !t.is_empty() {
+                title = Some(t);
+            }
+        } else if fid == b"APIC" && cover.is_none() && body.len() > 16 {
+            let enc = body[0];
+            // Null-terminated MIME string (always Latin-1)
+            if let Some(mime_end) = body[1..].iter().position(|&b| b == 0) {
+                let after_type = 1 + mime_end + 1 + 1; // +nul +picture_type(1)
+                if after_type < body.len() {
+                    let desc = &body[after_type..];
+                    let img_off = if enc == 1 || enc == 2 {
+                        // UTF-16 double-null terminator
+                        let mut k = 0;
+                        while k + 1 < desc.len() && !(desc[k] == 0 && desc[k + 1] == 0) {
+                            k += 2;
+                        }
+                        after_type + (k + 2).min(desc.len())
+                    } else {
+                        desc.iter()
+                            .position(|&b| b == 0)
+                            .map(|k| after_type + k + 1)
+                            .unwrap_or(body.len())
+                    };
+                    if img_off + 16 < body.len() {
+                        cover = Some(body[img_off..].to_vec());
+                    }
+                }
+            }
+        }
+    }
+    (title, cover)
+}
+
+fn decode_id3_text(enc: u8, bytes: &[u8]) -> String {
+    match enc {
+        1 => {
+            if bytes.starts_with(&[0xFF, 0xFE]) {
+                let u16s: Vec<u16> = bytes[2..]
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect();
+                String::from_utf16_lossy(&u16s)
+            } else if bytes.starts_with(&[0xFE, 0xFF]) {
+                let u16s: Vec<u16> = bytes[2..]
+                    .chunks_exact(2)
+                    .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                    .collect();
+                String::from_utf16_lossy(&u16s)
+            } else {
+                String::from_utf8_lossy(bytes).to_string()
+            }
+        }
+        2 => {
+            let u16s: Vec<u16> = bytes
+                .chunks_exact(2)
+                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .collect();
+            String::from_utf16_lossy(&u16s)
+        }
+        _ => String::from_utf8_lossy(bytes).to_string(),
+    }
+}
+
+fn decode_base64(input: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity((input.len() * 3) / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for &c in input {
+        if c == b'=' || c.is_ascii_whitespace() {
+            continue;
+        }
+        let val = match c {
+            b'A'..=b'Z' => (c - b'A') as u32,
+            b'a'..=b'z' => (c - b'a' + 26) as u32,
+            b'0'..=b'9' => (c - b'0' + 52) as u32,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Some(out)
 }
 
 fn flac_header_crc_ok(hdr: &[u8]) -> bool {

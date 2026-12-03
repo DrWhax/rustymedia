@@ -243,6 +243,7 @@ impl<R: Read + Seek> AviDemuxer<R> {
                             extradata: st.extradata.clone(),
                             color,
                             rotation_deg: 0,
+                            interlaced: false,
                             language: None,
                             name: None,
                         });
@@ -280,6 +281,7 @@ impl<R: Read + Seek> AviDemuxer<R> {
             audio_tracks,
             subtitle_tracks: Vec::new(),
             chapters: Vec::new(),
+            cover_art: None,
         };
 
         Ok(Self {
@@ -520,6 +522,7 @@ fn parse_strl<R: Read + Seek>(
                 0x0055 => AudioCodec::Mp3,
                 0x00FF => AudioCodec::Aac,
                 0x2000 => AudioCodec::Ac3,
+                0x2001 => AudioCodec::Dts,
                 0x0160 => AudioCodec::WmaV1,
                 0x0161 => AudioCodec::WmaV2,
                 0x0162 => AudioCodec::WmaPro,

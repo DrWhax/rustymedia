@@ -67,6 +67,8 @@ uniform vec2 u_tex_size;
 uniform vec4 u_eq;
 // Unsharp-mask luma sharpening strength [0.0, 1.5]
 uniform float u_sharpen;
+// 0 = Off, 1 = Motion-adaptive vertical deinterlace
+uniform int u_deinterlace;
 
 // Visible sub-rectangle inside coded surface (for cropped Y-tiled DMA-BUF surfaces)
 uniform vec2 u_uv_offset;
@@ -158,6 +160,34 @@ void main() {
             : texture(u_tex_y, uv_y).r;
         u_raw = texture(u_tex_u, uv_c).r;
         v_raw = texture(u_tex_v, uv_c).r;
+    }
+
+    if (u_deinterlace == 1) {
+        vec2 py = vec2(0.0, 1.0 / max(u_tex_size.y, 1.0));
+        float y_up = texture(u_tex_y, clamp(uv_y - py, u_uv_min_y, u_uv_max_y)).r;
+        float y_dn = texture(u_tex_y, clamp(uv_y + py, u_uv_min_y, u_uv_max_y)).r;
+        float y_avg = 0.5 * (y_up + y_dn);
+        float comb = abs(y_raw - y_avg);
+        float slope = abs(y_up - y_dn);
+        float blend = smoothstep(0.015, 0.10, comb - 0.30 * slope);
+        y_raw = mix(y_raw, y_avg, blend);
+        if (blend > 0.1) {
+            vec2 pc = vec2(0.0, 2.0 / max(u_tex_size.y, 1.0));
+            if (u_format == 0 || u_format == 1) {
+                vec2 uv_up = texture(u_tex_u, clamp(uv_c - pc, u_uv_min_c, u_uv_max_c)).rg;
+                vec2 uv_dn = texture(u_tex_u, clamp(uv_c + pc, u_uv_min_c, u_uv_max_c)).rg;
+                vec2 uv_avg = 0.5 * (uv_up + uv_dn);
+                u_raw = mix(u_raw, uv_avg.r, blend * 0.75);
+                v_raw = mix(v_raw, uv_avg.g, blend * 0.75);
+            } else {
+                float u_avg = 0.5 * (texture(u_tex_u, clamp(uv_c - pc, u_uv_min_c, u_uv_max_c)).r
+                    + texture(u_tex_u, clamp(uv_c + pc, u_uv_min_c, u_uv_max_c)).r);
+                float v_avg = 0.5 * (texture(u_tex_v, clamp(uv_c - pc, u_uv_min_c, u_uv_max_c)).r
+                    + texture(u_tex_v, clamp(uv_c + pc, u_uv_min_c, u_uv_max_c)).r);
+                u_raw = mix(u_raw, u_avg, blend * 0.75);
+                v_raw = mix(v_raw, v_avg, blend * 0.75);
+            }
+        }
     }
 
     if (u_sharpen > 0.001) {
@@ -509,6 +539,7 @@ pub struct VideoGlRenderer {
     u_tex_size: Option<glow::UniformLocation>,
     u_eq: Option<glow::UniformLocation>,
     u_sharpen: Option<glow::UniformLocation>,
+    u_deinterlace: Option<glow::UniformLocation>,
     u_rotation: Option<glow::UniformLocation>,
     u_uv_offset: Option<glow::UniformLocation>,
     u_uv_scale: Option<glow::UniformLocation>,
@@ -586,6 +617,7 @@ impl VideoGlRenderer {
             let u_tex_size = gl.get_uniform_location(program, "u_tex_size");
             let u_eq = gl.get_uniform_location(program, "u_eq");
             let u_sharpen = gl.get_uniform_location(program, "u_sharpen");
+            let u_deinterlace = gl.get_uniform_location(program, "u_deinterlace");
             let u_rotation = gl.get_uniform_location(program, "u_rotation");
             let u_uv_offset = gl.get_uniform_location(program, "u_uv_offset");
             let u_uv_scale = gl.get_uniform_location(program, "u_uv_scale");
@@ -630,6 +662,7 @@ impl VideoGlRenderer {
                 u_tex_size,
                 u_eq,
                 u_sharpen,
+                u_deinterlace,
                 u_rotation,
                 u_uv_offset,
                 u_uv_scale,
@@ -1047,7 +1080,14 @@ impl VideoGlRenderer {
         self.has_frame = true;
     }
 
-    pub fn paint(&self, gl: &glow::Context, hq_scale: bool, rotation_deg: u16, eq: VideoEq) {
+    pub fn paint(
+        &self,
+        gl: &glow::Context,
+        hq_scale: bool,
+        rotation_deg: u16,
+        eq: VideoEq,
+        deinterlace: bool,
+    ) {
         if !self.has_frame {
             return;
         }
@@ -1113,6 +1153,7 @@ impl VideoGlRenderer {
                 eq.gamma,
             );
             gl.uniform_1_f32(self.u_sharpen.as_ref(), eq.sharpen);
+            gl.uniform_1_i32(self.u_deinterlace.as_ref(), i32::from(deinterlace));
             gl.uniform_1_i32(self.u_rotation.as_ref(), rot_id);
             gl.uniform_2_f32(self.u_uv_offset.as_ref(), self.uv_offset[0], self.uv_offset[1]);
             gl.uniform_2_f32(self.u_uv_scale.as_ref(), self.uv_scale[0], self.uv_scale[1]);

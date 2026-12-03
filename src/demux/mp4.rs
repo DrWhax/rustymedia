@@ -77,6 +77,7 @@ impl<R: Read + Seek + Send> Mp4Demuxer<R> {
         let mut movie_timescale: u32 = 1000;
         let mut movie_duration_units: u64 = 0;
         let mut title: Option<String> = None;
+        let mut cover_art: Option<Vec<u8>> = None;
         let mut chapters: Vec<ChapterInfo> = Vec::new();
         let mut tracks: Vec<TrackBuild> = Vec::new();
         let mut trex_map: HashMap<u32, TrexDefaults> = HashMap::new();
@@ -98,6 +99,7 @@ impl<R: Read + Seek + Send> Mp4Demuxer<R> {
                         &mut movie_timescale,
                         &mut movie_duration_units,
                         &mut title,
+                        &mut cover_art,
                         &mut chapters,
                         &mut tracks,
                         &mut trex_map,
@@ -184,6 +186,7 @@ impl<R: Read + Seek + Send> Mp4Demuxer<R> {
                             extradata: t.extradata.clone(),
                             color,
                             rotation_deg: t.rotation_deg,
+                            interlaced: false,
                             language: t.language.clone(),
                             name: t.name.clone(),
                         });
@@ -274,6 +277,7 @@ impl<R: Read + Seek + Send> Mp4Demuxer<R> {
             audio_tracks,
             subtitle_tracks,
             chapters,
+            cover_art,
         };
 
         Ok(Self {
@@ -439,6 +443,7 @@ fn parse_moov<R: Read + Seek>(
     movie_timescale: &mut u32,
     movie_duration: &mut u64,
     title: &mut Option<String>,
+    cover_art: &mut Option<Vec<u8>>,
     chapters: &mut Vec<ChapterInfo>,
     tracks: &mut Vec<TrackBuild>,
     trex_map: &mut HashMap<u32, TrexDefaults>,
@@ -477,7 +482,7 @@ fn parse_moov<R: Read + Seek>(
                 parse_mvex(r, ds, be, trex_map)?;
             }
             b"udta" => {
-                let _ = parse_udta_meta(r, ds, be, title, chapters);
+                let _ = parse_udta_meta(r, ds, be, title, cover_art, chapters);
             }
             _ => {}
         }
@@ -494,6 +499,7 @@ fn parse_udta_meta<R: Read + Seek>(
     start: u64,
     end: u64,
     title: &mut Option<String>,
+    cover_art: &mut Option<Vec<u8>>,
     chapters: &mut Vec<ChapterInfo>,
 ) -> Result<()> {
     let mut pos = start;
@@ -503,9 +509,9 @@ fn parse_udta_meta<R: Read + Seek>(
         };
         if &bt == b"meta" && ds + 4 < be {
             // FullBox: 4 bytes version/flags then children
-            let _ = parse_udta_meta(r, ds + 4, be, title, chapters);
+            let _ = parse_udta_meta(r, ds + 4, be, title, cover_art, chapters);
         } else if &bt == b"ilst" {
-            let _ = parse_udta_meta(r, ds, be, title, chapters);
+            let _ = parse_udta_meta(r, ds, be, title, cover_art, chapters);
         } else if &bt == b"chpl" && ds + 5 <= be && chapters.is_empty() {
             // Nero chapter list box
             let raw = read_exact_at(r, ds, (be - ds) as usize)?;
@@ -549,6 +555,26 @@ fn parse_udta_meta<R: Read + Seek>(
                         },
                     });
                 }
+            }
+        } else if &bt == b"covr" && cover_art.is_none() {
+            let mut cpos = ds;
+            while cpos + 8 <= be {
+                let Some((cbt, _, cds, cbe)) = read_box_header(r, cpos, be)? else {
+                    break;
+                };
+                if &cbt == b"data" && cds + 8 < cbe {
+                    let len = (cbe - (cds + 8)) as usize;
+                    if len > 16 && len <= 16 * 1024 * 1024 {
+                        if let Ok(bytes) = read_exact_at(r, cds + 8, len) {
+                            *cover_art = Some(bytes);
+                            break;
+                        }
+                    }
+                }
+                if cbe <= cpos {
+                    break;
+                }
+                cpos = cbe;
             }
         } else if &bt == b"\xa9nam" {
             let mut cpos = ds;
@@ -969,6 +995,10 @@ fn parse_stsd<R: Read + Seek>(
             }
             b"ec-3" => {
                 tb.audio_codec = Some(AudioCodec::Eac3);
+                parse_audio_sample_entry(r, ds, be, tb)?;
+            }
+            b"dtsc" | b"dtsh" | b"dtsl" | b"dtse" => {
+                tb.audio_codec = Some(AudioCodec::Dts);
                 parse_audio_sample_entry(r, ds, be, tb)?;
             }
             b"Opus" => {
