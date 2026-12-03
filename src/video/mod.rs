@@ -3,6 +3,8 @@ pub mod bitstream;
 pub mod hw_i915;
 #[cfg(all(target_os = "linux", feature = "hw-i915"))]
 pub mod hw_zc;
+#[cfg(all(target_os = "linux", feature = "hw-i915"))]
+pub mod legacy_hw;
 pub mod sw;
 #[cfg(all(target_os = "linux", feature = "hw-i915"))]
 pub mod vp8_hw;

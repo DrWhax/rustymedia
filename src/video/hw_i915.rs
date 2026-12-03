@@ -2,6 +2,7 @@
 
 use super::bitstream::{AvccToAnnexB, HvccToAnnexB};
 use super::hw_zc::{Av1ZcDecoder, H264ZcDecoder, HevcZcDecoder, Vp9ZcDecoder};
+use super::legacy_hw::{MjpegHwDecoder, Mpeg2HwDecoder};
 use super::vp8_hw::Vp8HwDecoder;
 use super::{VideoDecoder, VideoFrame};
 use crate::demux::{Packet, VideoCodec, VideoTrackInfo};
@@ -59,6 +60,16 @@ pub fn create_hw_decoder(
             let dev = Device::open(&node)
                 .map_err(|e| anyhow!("open i915-rs device {node}: {e}"))?;
             Ok(Box::new(Vp8HwDecoder::new(dev, zero_copy)?))
+        }
+        VideoCodec::Mpeg2 => {
+            let dev = Device::open(&node)
+                .map_err(|e| anyhow!("open i915-rs device {node}: {e}"))?;
+            Ok(Box::new(Mpeg2HwDecoder::new(dev, &track.extradata, zero_copy)?))
+        }
+        VideoCodec::Mjpeg => {
+            let dev = Device::open(&node)
+                .map_err(|e| anyhow!("open i915-rs device {node}: {e}"))?;
+            Ok(Box::new(MjpegHwDecoder::new(dev, zero_copy)?))
         }
         _ => bail!("codec {} is not supported by i915-rs hardware decode", track.codec),
     }

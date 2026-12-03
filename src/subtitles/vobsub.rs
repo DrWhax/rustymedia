@@ -345,6 +345,142 @@ fn default_palette() -> [[u8; 3]; 16] {
     ]
 }
 
+/// Parse an external VobSub `.idx` + sibling `.sub` file pair into `(start_ns, end_ns, BitmapSubtitle)` cues.
+pub fn parse_idx_sub_files(idx_path: &std::path::Path) -> anyhow::Result<Vec<(i64, i64, BitmapSubtitle)>> {
+    let idx_bytes = std::fs::read(idx_path)?;
+    let dec = VobSubDecoder::from_idx_header(&idx_bytes);
+
+    let sub_path = {
+        let lower = idx_path.with_extension("sub");
+        if lower.is_file() {
+            lower
+        } else {
+            let upper = idx_path.with_extension("SUB");
+            if upper.is_file() {
+                upper
+            } else {
+                anyhow::bail!("missing sibling .sub file for {}", idx_path.display());
+            }
+        }
+    };
+    let sub_data = std::fs::read(&sub_path)?;
+
+    let text = String::from_utf8_lossy(&idx_bytes);
+    let mut langidx: usize = 0;
+    let mut cur_track: Option<usize> = None;
+    let mut tracks: std::collections::BTreeMap<usize, Vec<(i64, usize)>> =
+        std::collections::BTreeMap::new();
+
+    for raw in text.lines() {
+        let line = raw.trim();
+        if let Some(rest) = line.strip_prefix("langidx:") {
+            if let Ok(v) = rest.trim().parse::<usize>() {
+                langidx = v;
+            }
+        } else if line.starts_with("id:") {
+            if let Some(pos) = line.find("index:") {
+                if let Ok(idx) = line[pos + 6..].trim().parse::<usize>() {
+                    cur_track = Some(idx);
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("timestamp:") {
+            if let Some((ts_str, fp_part)) = rest.split_once(',') {
+                if let Some(fp_str) = fp_part.trim().strip_prefix("filepos:") {
+                    if let (Some(pts_ns), Ok(filepos)) = (
+                        parse_idx_timestamp(ts_str.trim()),
+                        usize::from_str_radix(fp_str.trim(), 16),
+                    ) {
+                        let tid = cur_track.unwrap_or(0);
+                        tracks.entry(tid).or_default().push((pts_ns, filepos));
+                    }
+                }
+            }
+        }
+    }
+
+    let entries = tracks
+        .remove(&langidx)
+        .or_else(|| tracks.into_values().next())
+        .unwrap_or_default();
+
+    let mut cues = Vec::new();
+    for (i, &(pts_ns, filepos)) in entries.iter().enumerate() {
+        if filepos >= sub_data.len() {
+            continue;
+        }
+        let next_pos = entries
+            .get(i + 1)
+            .map(|&(_, p)| p)
+            .filter(|&p| p > filepos)
+            .unwrap_or(sub_data.len())
+            .min(sub_data.len());
+        let spu = extract_spu_from_mpeg_ps(&sub_data[filepos..next_pos]);
+        if spu.len() >= 4 {
+            if let Some((s, e, bmp)) = dec.decode_packet(&spu, pts_ns, 0) {
+                cues.push((s, e, bmp));
+            }
+        }
+    }
+    Ok(cues)
+}
+
+fn parse_idx_timestamp(s: &str) -> Option<i64> {
+    // Format: HH:MM:SS:mmm (optional leading '-')
+    let (neg, s) = if let Some(rest) = s.strip_prefix('-') {
+        (true, rest)
+    } else {
+        (false, s)
+    };
+    let parts: Vec<&str> = s.split(':').collect();
+    if parts.len() != 4 {
+        return None;
+    }
+    let h: i64 = parts[0].parse().ok()?;
+    let m: i64 = parts[1].parse().ok()?;
+    let sec: i64 = parts[2].parse().ok()?;
+    let ms: i64 = parts[3].parse().ok()?;
+    let ns = ((h * 3600 + m * 60 + sec) * 1000 + ms) * 1_000_000;
+    Some(if neg { -ns } else { ns })
+}
+
+fn extract_spu_from_mpeg_ps(slice: &[u8]) -> Vec<u8> {
+    let mut spu = Vec::new();
+    let mut target_len: Option<usize> = None;
+    let mut i = 0usize;
+    while i + 6 <= slice.len() {
+        if slice[i] == 0x00 && slice[i + 1] == 0x00 && slice[i + 2] == 0x01 && slice[i + 3] == 0xBD
+        {
+            let pes_len = u16::from_be_bytes([slice[i + 4], slice[i + 5]]) as usize;
+            let pes_end = (i + 6 + pes_len).min(slice.len());
+            let body = &slice[i + 6..pes_end];
+            if body.len() >= 3 && (body[0] & 0xC0) == 0x80 {
+                let hdr_len = body[2] as usize;
+                let payload_start = 3 + hdr_len;
+                if payload_start + 1 < body.len() {
+                    let sub_id = body[payload_start];
+                    if (0x20..=0x3F).contains(&sub_id) {
+                        let chunk = &body[payload_start + 1..];
+                        if target_len.is_none() && chunk.len() >= 2 {
+                            target_len = Some(u16::from_be_bytes([chunk[0], chunk[1]]) as usize);
+                        }
+                        spu.extend_from_slice(chunk);
+                        if let Some(tl) = target_len {
+                            if spu.len() >= tl {
+                                spu.truncate(tl);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            i = pes_end.max(i + 4);
+        } else {
+            i += 1;
+        }
+    }
+    spu
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

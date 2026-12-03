@@ -368,8 +368,9 @@ impl RustyMediaApp {
             .add_filter(
                 "Media & Playlists",
                 &[
-                    "mp4", "m4v", "mov", "mkv", "webm", "wmv", "asf", "ts", "m2ts", "mts", "avi",
-                    "m3u", "m3u8",
+                    "mp4", "m4v", "mov", "mkv", "webm", "wmv", "asf", "ts", "m2ts", "mts", "mpg",
+                    "mpeg", "vob", "avi", "flv", "ivf", "wav", "flac", "mp3", "ogg", "oga", "opus",
+                    "m4a", "aac", "ac3", "eac3", "wma", "m3u", "m3u8",
                 ],
             )
             .add_filter("All Files", &["*"])
@@ -455,7 +456,7 @@ impl RustyMediaApp {
     fn open_subtitle_dialog(&mut self) {
         let picked = rfd::FileDialog::new()
             .set_title("Load Subtitles")
-            .add_filter("Subtitles", &["srt", "vtt", "ass", "ssa", "sup"])
+            .add_filter("Subtitles", &["srt", "vtt", "ass", "ssa", "sup", "idx"])
             .add_filter("All Files", &["*"])
             .pick_file();
         if let Some(path) = picked {
@@ -1219,6 +1220,65 @@ impl RustyMediaApp {
         let Some(ref player) = self.player else {
             return bounds;
         };
+        if player.info.video_tracks.is_empty() {
+            // Minimal monochrome audio-only canvas
+            let p = ui.painter();
+            let c = bounds.center();
+            p.circle_stroke(
+                Pos2::new(c.x, c.y - 34.0),
+                24.0,
+                Stroke::new(1.4, Color32::from_rgb(76, 76, 76)),
+            );
+            // Simple vector musical note
+            let nc = Pos2::new(c.x, c.y - 34.0);
+            p.circle_filled(Pos2::new(nc.x - 4.0, nc.y + 6.0), 4.0, FG_PRIMARY);
+            p.line_segment(
+                [Pos2::new(nc.x - 0.5, nc.y + 5.0), Pos2::new(nc.x - 0.5, nc.y - 9.0)],
+                Stroke::new(1.6, FG_PRIMARY),
+            );
+            p.line_segment(
+                [Pos2::new(nc.x - 0.5, nc.y - 9.0), Pos2::new(nc.x + 7.5, nc.y - 6.0)],
+                Stroke::new(2.0, FG_PRIMARY),
+            );
+
+            let title = player
+                .info
+                .title
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    player
+                        .path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Audio")
+                        .to_string()
+                });
+            p.text(
+                Pos2::new(c.x, c.y + 8.0),
+                Align2::CENTER_TOP,
+                truncate_str(&title, 60),
+                FontId::proportional(16.0),
+                FG_PRIMARY,
+            );
+            if let Some(at) = player.info.audio_tracks.first() {
+                let meta = format!(
+                    "{}  ·  {:.1} kHz  ·  {} ch",
+                    at.codec,
+                    at.sample_rate as f32 / 1000.0,
+                    at.channels
+                );
+                p.text(
+                    Pos2::new(c.x, c.y + 34.0),
+                    Align2::CENTER_TOP,
+                    meta,
+                    FontId::monospace(11.5),
+                    FG_MUTED,
+                );
+            }
+            return bounds;
+        }
         let Some((frame, generation)) = player.current_frame() else {
             return bounds;
         };

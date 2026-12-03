@@ -1,7 +1,11 @@
 pub mod asf;
+pub mod audio_file;
 pub mod avi;
+pub mod flv;
+pub mod ivf;
 pub mod mkv;
 pub mod mp4;
+pub mod mpegps;
 pub mod ts;
 
 use anyhow::{Context, Result, bail};
@@ -17,7 +21,11 @@ pub enum ContainerFormat {
     WebM,
     Asf,
     MpegTs,
+    MpegPs,
     Avi,
+    Flv,
+    Ivf,
+    Audio,
 }
 
 impl std::fmt::Display for ContainerFormat {
@@ -28,7 +36,11 @@ impl std::fmt::Display for ContainerFormat {
             Self::WebM => write!(f, "WebM"),
             Self::Asf => write!(f, "WMV/ASF"),
             Self::MpegTs => write!(f, "MPEG-TS"),
+            Self::MpegPs => write!(f, "MPEG-PS"),
             Self::Avi => write!(f, "AVI"),
+            Self::Flv => write!(f, "FLV"),
+            Self::Ivf => write!(f, "IVF"),
+            Self::Audio => write!(f, "Audio"),
         }
     }
 }
@@ -47,6 +59,8 @@ pub enum VideoCodec {
     Vp8,
     Vp9,
     Av1,
+    Mpeg2,
+    Mjpeg,
     Wmv2,
     Wmv3,
     Vc1,
@@ -61,6 +75,8 @@ impl std::fmt::Display for VideoCodec {
             Self::Vp8 => write!(f, "VP8"),
             Self::Vp9 => write!(f, "VP9"),
             Self::Av1 => write!(f, "AV1"),
+            Self::Mpeg2 => write!(f, "MPEG-2"),
+            Self::Mjpeg => write!(f, "MJPEG"),
             Self::Wmv2 => write!(f, "WMV2 (WMV8)"),
             Self::Wmv3 => write!(f, "WMV3 (WMV9)"),
             Self::Vc1 => write!(f, "VC-1"),
@@ -82,7 +98,12 @@ pub enum AudioCodec {
     Flac,
     Alac,
     PcmSignedLe { bits: u16 },
+    PcmSignedBe { bits: u16 },
+    PcmUnsigned8,
     PcmFloatLe { bits: u16 },
+    BlurayLpcm,
+    AdpcmMs,
+    AdpcmIma,
     WmaV1,
     WmaV2,
     WmaPro,
@@ -103,7 +124,12 @@ impl std::fmt::Display for AudioCodec {
             Self::Flac => write!(f, "FLAC"),
             Self::Alac => write!(f, "ALAC"),
             Self::PcmSignedLe { bits } => write!(f, "PCM s{bits}le"),
+            Self::PcmSignedBe { bits } => write!(f, "PCM s{bits}be"),
+            Self::PcmUnsigned8 => write!(f, "PCM u8"),
             Self::PcmFloatLe { bits } => write!(f, "PCM f{bits}le"),
+            Self::BlurayLpcm => write!(f, "Blu-ray LPCM"),
+            Self::AdpcmMs => write!(f, "MS ADPCM"),
+            Self::AdpcmIma => write!(f, "IMA ADPCM"),
             Self::WmaV1 => write!(f, "WMA v1"),
             Self::WmaV2 => write!(f, "WMA v2"),
             Self::WmaPro => write!(f, "WMA Pro"),
@@ -355,6 +381,18 @@ pub fn sniff_container(path: &Path) -> Result<ContainerFormat> {
     if n >= 12 && &header[0..4] == b"RIFF" && &header[8..12] == b"AVI " {
         return Ok(ContainerFormat::Avi);
     }
+    if n >= 12 && &header[0..4] == b"RIFF" && &header[8..12] == b"WAVE" {
+        return Ok(ContainerFormat::Audio);
+    }
+    if n >= 4 && &header[0..4] == b"DKIF" {
+        return Ok(ContainerFormat::Ivf);
+    }
+    if n >= 3 && &header[0..3] == b"FLV" {
+        return Ok(ContainerFormat::Flv);
+    }
+    if n >= 4 && (&header[0..4] == b"fLaC" || &header[0..4] == b"OggS") {
+        return Ok(ContainerFormat::Audio);
+    }
     if n >= 8
         && (&header[4..8] == b"ftyp"
             || &header[4..8] == b"moov"
@@ -364,8 +402,17 @@ pub fn sniff_container(path: &Path) -> Result<ContainerFormat> {
     {
         return Ok(ContainerFormat::Mp4);
     }
+    if n >= 4 && header[0] == 0x00 && header[1] == 0x00 && header[2] == 0x01 && header[3] == 0xBA {
+        return Ok(ContainerFormat::MpegPs);
+    }
     if ts::detect_ts_layout(&header[..n]).is_some() {
         return Ok(ContainerFormat::MpegTs);
+    }
+    if n >= 3 && &header[0..3] == b"ID3" {
+        return Ok(ContainerFormat::Audio);
+    }
+    if n >= 2 && header[0] == 0x0B && header[1] == 0x77 {
+        return Ok(ContainerFormat::Audio);
     }
 
     // Fallback by extension
@@ -380,7 +427,13 @@ pub fn sniff_container(path: &Path) -> Result<ContainerFormat> {
         Some("webm") => Ok(ContainerFormat::WebM),
         Some("wmv" | "asf" | "wma") => Ok(ContainerFormat::Asf),
         Some("ts" | "m2ts" | "mts") => Ok(ContainerFormat::MpegTs),
+        Some("mpg" | "mpeg" | "vob") => Ok(ContainerFormat::MpegPs),
         Some("avi") => Ok(ContainerFormat::Avi),
+        Some("flv") => Ok(ContainerFormat::Flv),
+        Some("ivf") => Ok(ContainerFormat::Ivf),
+        Some("wav" | "flac" | "mp3" | "ogg" | "oga" | "opus" | "aac" | "ac3" | "eac3") => {
+            Ok(ContainerFormat::Audio)
+        }
         _ => bail!("unrecognized container format for {}", path.display()),
     }
 }
@@ -407,9 +460,29 @@ pub fn open_demuxer(path: &Path) -> Result<Box<dyn Demuxer>> {
             let demux = ts::TsDemuxer::open(BufReader::new(file))?;
             Ok(Box::new(demux))
         }
+        ContainerFormat::MpegPs => {
+            let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+            let demux = mpegps::MpegPsDemuxer::open(BufReader::new(file))?;
+            Ok(Box::new(demux))
+        }
         ContainerFormat::Avi => {
             let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
             let demux = avi::AviDemuxer::open(BufReader::new(file))?;
+            Ok(Box::new(demux))
+        }
+        ContainerFormat::Flv => {
+            let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+            let demux = flv::FlvDemuxer::open(BufReader::new(file))?;
+            Ok(Box::new(demux))
+        }
+        ContainerFormat::Ivf => {
+            let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+            let demux = ivf::IvfDemuxer::open(BufReader::new(file))?;
+            Ok(Box::new(demux))
+        }
+        ContainerFormat::Audio => {
+            let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+            let demux = audio_file::AudioFileDemuxer::open(BufReader::new(file))?;
             Ok(Box::new(demux))
         }
     }

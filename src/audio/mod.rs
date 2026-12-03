@@ -52,6 +52,17 @@ pub fn create_audio_decoder(track: &AudioTrackInfo) -> Result<Box<dyn AudioDecod
             Ok(Box::new(WmaAudioDecoder::new(track)?))
         }
         AudioCodec::Ac3 | AudioCodec::Eac3 => Ok(Box::new(Ac3AudioDecoder::new(track)?)),
+        AudioCodec::PcmSignedBe { bits } => Ok(Box::new(PcmBeAudioDecoder {
+            bits: bits.max(16),
+            sample_rate: track.sample_rate.max(8000),
+            channels: track.channels.max(1),
+        })),
+        AudioCodec::PcmUnsigned8 => Ok(Box::new(PcmU8AudioDecoder {
+            sample_rate: track.sample_rate.max(8000),
+            channels: track.channels.max(1),
+        })),
+        AudioCodec::BlurayLpcm => Ok(Box::new(BlurayLpcmDecoder)),
+        AudioCodec::AdpcmMs | AudioCodec::AdpcmIma => Ok(Box::new(AdpcmAudioDecoder::new(track))),
         _ => Ok(Box::new(SymphoniaAudio::new(track)?)),
     }
 }
@@ -390,6 +401,342 @@ impl AudioDecoder for Ac3AudioDecoder {
 
     fn codec_name(&self) -> String {
         self.label.clone()
+    }
+}
+
+// ============================================================================
+// Pure-Rust Big-Endian PCM, Unsigned 8-bit PCM, Blu-ray LPCM & ADPCM Decoders
+// ============================================================================
+
+struct PcmBeAudioDecoder {
+    bits: u16,
+    sample_rate: u32,
+    channels: u16,
+}
+
+impl AudioDecoder for PcmBeAudioDecoder {
+    fn decode(&mut self, packet: &Packet) -> Result<Option<AudioChunk>> {
+        let d = &packet.data;
+        if d.is_empty() {
+            return Ok(None);
+        }
+        let samples = decode_be_pcm_bytes(d, self.bits);
+        if samples.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(AudioChunk {
+            pts_ns: packet.pts_ns,
+            sample_rate: self.sample_rate,
+            channels: self.channels,
+            samples,
+        }))
+    }
+    fn reset(&mut self) {}
+    fn codec_name(&self) -> String {
+        format!("Pure-Rust (PCM s{}be)", self.bits)
+    }
+}
+
+struct PcmU8AudioDecoder {
+    sample_rate: u32,
+    channels: u16,
+}
+
+impl AudioDecoder for PcmU8AudioDecoder {
+    fn decode(&mut self, packet: &Packet) -> Result<Option<AudioChunk>> {
+        if packet.data.is_empty() {
+            return Ok(None);
+        }
+        let samples: Vec<f32> = packet
+            .data
+            .iter()
+            .map(|&b| (b as f32 - 128.0) / 128.0)
+            .collect();
+        Ok(Some(AudioChunk {
+            pts_ns: packet.pts_ns,
+            sample_rate: self.sample_rate,
+            channels: self.channels,
+            samples,
+        }))
+    }
+    fn reset(&mut self) {}
+    fn codec_name(&self) -> String {
+        "Pure-Rust (PCM u8)".to_string()
+    }
+}
+
+/// Blu-ray HDMV LPCM (stream type `0x80`): 4-byte packet header + big-endian PCM samples.
+struct BlurayLpcmDecoder;
+
+impl AudioDecoder for BlurayLpcmDecoder {
+    fn decode(&mut self, packet: &Packet) -> Result<Option<AudioChunk>> {
+        let d = &packet.data;
+        if d.len() <= 4 {
+            return Ok(None);
+        }
+        let ch_assign = (d[2] >> 4) & 0x0F;
+        let sr_code = d[2] & 0x0F;
+        let bps_code = (d[3] >> 6) & 0x03;
+
+        let sample_rate = match sr_code {
+            1 => 48_000,
+            4 => 96_000,
+            5 => 192_000,
+            _ => 48_000,
+        };
+        let (channels, coded_channels) = match ch_assign {
+            1 => (1u16, 2usize), // mono is padded to 2 channels in Blu-ray LPCM
+            3 => (2, 2),
+            4 | 5 => (3, 4),
+            6 | 7 => (4, 4),
+            8 => (5, 6),
+            9 => (6, 6),
+            10 => (7, 8),
+            11 => (8, 8),
+            _ => (2, 2),
+        };
+        let bits = match bps_code {
+            1 => 16u16,
+            2 => 20,
+            3 => 24,
+            _ => 16,
+        };
+
+        let raw = decode_be_pcm_bytes(&d[4..], if bits == 20 { 24 } else { bits });
+        let samples = if coded_channels == channels as usize {
+            raw
+        } else {
+            let mut trimmed = Vec::with_capacity((raw.len() / coded_channels) * channels as usize);
+            for frame in raw.chunks_exact(coded_channels) {
+                trimmed.extend_from_slice(&frame[..channels as usize]);
+            }
+            trimmed
+        };
+        if samples.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(AudioChunk {
+            pts_ns: packet.pts_ns,
+            sample_rate,
+            channels,
+            samples,
+        }))
+    }
+    fn reset(&mut self) {}
+    fn codec_name(&self) -> String {
+        "Pure-Rust (Blu-ray LPCM)".to_string()
+    }
+}
+
+fn decode_be_pcm_bytes(d: &[u8], bits: u16) -> Vec<f32> {
+    match bits {
+        24 => d
+            .chunks_exact(3)
+            .map(|c| {
+                let raw = ((c[0] as i32) << 24) | ((c[1] as i32) << 16) | ((c[2] as i32) << 8);
+                (raw >> 8) as f32 / 8_388_608.0
+            })
+            .collect(),
+        32 => d
+            .chunks_exact(4)
+            .map(|c| i32::from_be_bytes([c[0], c[1], c[2], c[3]]) as f32 / 2_147_483_648.0)
+            .collect(),
+        _ => d
+            .chunks_exact(2)
+            .map(|c| i16::from_be_bytes([c[0], c[1]]) as f32 / 32768.0)
+            .collect(),
+    }
+}
+
+struct AdpcmAudioDecoder {
+    is_ms: bool,
+    sample_rate: u32,
+    channels: u16,
+    block_align: usize,
+}
+
+impl AdpcmAudioDecoder {
+    fn new(track: &AudioTrackInfo) -> Self {
+        Self {
+            is_ms: track.codec == AudioCodec::AdpcmMs,
+            sample_rate: track.sample_rate.max(8000),
+            channels: track.channels.clamp(1, 2),
+            block_align: track.block_align as usize,
+        }
+    }
+}
+
+impl AudioDecoder for AdpcmAudioDecoder {
+    fn decode(&mut self, packet: &Packet) -> Result<Option<AudioChunk>> {
+        let d = &packet.data;
+        if d.is_empty() {
+            return Ok(None);
+        }
+        let ch = self.channels as usize;
+        let blk = if self.block_align > 0 && d.len() >= self.block_align {
+            self.block_align
+        } else {
+            d.len()
+        };
+        let mut samples = Vec::new();
+        for block in d.chunks(blk) {
+            if self.is_ms {
+                decode_ms_adpcm_block(block, ch, &mut samples);
+            } else {
+                decode_ima_adpcm_block(block, ch, &mut samples);
+            }
+        }
+        if samples.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(AudioChunk {
+            pts_ns: packet.pts_ns,
+            sample_rate: self.sample_rate,
+            channels: self.channels,
+            samples,
+        }))
+    }
+    fn reset(&mut self) {}
+    fn codec_name(&self) -> String {
+        if self.is_ms {
+            "Pure-Rust (MS ADPCM)".to_string()
+        } else {
+            "Pure-Rust (IMA ADPCM)".to_string()
+        }
+    }
+}
+
+fn decode_ms_adpcm_block(block: &[u8], ch: usize, out: &mut Vec<f32>) {
+    const ADAPT: [i32; 16] = [
+        230, 230, 230, 230, 307, 409, 512, 614, 768, 614, 512, 409, 307, 230, 230, 230,
+    ];
+    const COEF1: [i32; 7] = [256, 512, 0, 192, 240, 460, 392];
+    const COEF2: [i32; 7] = [0, -256, 0, 64, 0, -208, -232];
+
+    let hdr_len = ch * 7;
+    if block.len() < hdr_len {
+        return;
+    }
+    let mut pred = [0usize; 2];
+    let mut delta = [0i32; 2];
+    let mut s1 = [0i32; 2];
+    let mut s2 = [0i32; 2];
+    for c in 0..ch {
+        pred[c] = (block[c] as usize).min(6);
+    }
+    for c in 0..ch {
+        let o = ch + c * 2;
+        delta[c] = i16::from_le_bytes([block[o], block[o + 1]]) as i32;
+    }
+    for c in 0..ch {
+        let o = ch * 3 + c * 2;
+        s1[c] = i16::from_le_bytes([block[o], block[o + 1]]) as i32;
+    }
+    for c in 0..ch {
+        let o = ch * 5 + c * 2;
+        s2[c] = i16::from_le_bytes([block[o], block[o + 1]]) as i32;
+    }
+    // Emit initial 2 header samples per channel
+    for c in 0..ch {
+        out.push(s2[c] as f32 / 32768.0);
+    }
+    for c in 0..ch {
+        out.push(s1[c] as f32 / 32768.0);
+    }
+
+    let mut cur_ch = 0usize;
+    for &byte in &block[hdr_len..] {
+        for nib in [(byte >> 4) & 0x0F, byte & 0x0F] {
+            let signed = if nib >= 8 { nib as i32 - 16 } else { nib as i32 };
+            let c = cur_ch;
+            let p = ((s1[c] * COEF1[pred[c]] + s2[c] * COEF2[pred[c]]) / 256)
+                + signed * delta[c];
+            let clamped = p.clamp(-32768, 32767);
+            s2[c] = s1[c];
+            s1[c] = clamped;
+            delta[c] = ((ADAPT[nib as usize] * delta[c]) / 256).max(16);
+            out.push(clamped as f32 / 32768.0);
+            cur_ch = (cur_ch + 1) % ch;
+        }
+    }
+}
+
+fn decode_ima_adpcm_block(block: &[u8], ch: usize, out: &mut Vec<f32>) {
+    const INDEX_TAB: [i32; 16] = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8];
+    const STEP_TAB: [i32; 89] = [
+        7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60,
+        66, 73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371,
+        408, 449, 494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878,
+        2066, 2272, 2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845,
+        8630, 9493, 10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086,
+        29794, 32767,
+    ];
+
+    if block.len() < ch * 4 {
+        return;
+    }
+    let mut pred = [0i32; 2];
+    let mut idx = [0i32; 2];
+    for c in 0..ch {
+        let o = c * 4;
+        pred[c] = i16::from_le_bytes([block[o], block[o + 1]]) as i32;
+        idx[c] = (block[o + 2] as i32).clamp(0, 88);
+    }
+    for c in 0..ch {
+        out.push(pred[c] as f32 / 32768.0);
+    }
+
+    let mut step_sample = |c: usize, nib: u8| -> f32 {
+        let step = STEP_TAB[idx[c] as usize];
+        let mut diff = step >> 3;
+        if (nib & 1) != 0 {
+            diff += step >> 2;
+        }
+        if (nib & 2) != 0 {
+            diff += step >> 1;
+        }
+        if (nib & 4) != 0 {
+            diff += step;
+        }
+        if (nib & 8) != 0 {
+            pred[c] -= diff;
+        } else {
+            pred[c] += diff;
+        }
+        pred[c] = pred[c].clamp(-32768, 32767);
+        idx[c] = (idx[c] + INDEX_TAB[nib as usize]).clamp(0, 88);
+        pred[c] as f32 / 32768.0
+    };
+
+    let mut pos = ch * 4;
+    if ch == 1 {
+        while pos < block.len() {
+            let b = block[pos];
+            out.push(step_sample(0, b & 0x0F));
+            out.push(step_sample(0, (b >> 4) & 0x0F));
+            pos += 1;
+        }
+    } else {
+        // WAV IMA stereo interleaves 4 bytes (8 nibbles) per channel
+        while pos + 8 <= block.len() {
+            let mut ch0 = [0.0f32; 8];
+            let mut ch1 = [0.0f32; 8];
+            for k in 0..4 {
+                let b = block[pos + k];
+                ch0[k * 2] = step_sample(0, b & 0x0F);
+                ch0[k * 2 + 1] = step_sample(0, (b >> 4) & 0x0F);
+            }
+            for k in 0..4 {
+                let b = block[pos + 4 + k];
+                ch1[k * 2] = step_sample(1, b & 0x0F);
+                ch1[k * 2 + 1] = step_sample(1, (b >> 4) & 0x0F);
+            }
+            for k in 0..8 {
+                out.push(ch0[k]);
+                out.push(ch1[k]);
+            }
+            pos += 8;
+        }
     }
 }
 

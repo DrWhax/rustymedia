@@ -8,7 +8,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 const VIDEO_EXTS: &[&str] = &[
-    "mp4", "m4v", "mov", "mkv", "webm", "wmv", "asf", "ts", "m2ts", "mts", "avi",
+    "mp4", "m4v", "mov", "mkv", "webm", "wmv", "asf", "ts", "m2ts", "mts", "mpg", "mpeg", "vob",
+    "avi", "flv", "ivf", "wav", "flac", "mp3", "ogg", "oga", "opus", "m4a", "aac", "ac3", "eac3",
+    "wma",
 ];
 const PLAYLIST_EXTS: &[&str] = &["m3u", "m3u8"];
 
@@ -30,7 +32,7 @@ pub fn is_subtitle_file(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())
-        .is_some_and(|ext| matches!(ext.as_str(), "srt" | "vtt" | "ass" | "ssa" | "sup"))
+        .is_some_and(|ext| matches!(ext.as_str(), "srt" | "vtt" | "ass" | "ssa" | "sup" | "idx"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

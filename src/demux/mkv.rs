@@ -1413,6 +1413,8 @@ fn map_mkv_video_codec(codec_id: &str, private: &[u8]) -> (VideoCodec, Vec<u8>) 
         "V_VP8" => (VideoCodec::Vp8, private.to_vec()),
         "V_VP9" => (VideoCodec::Vp9, private.to_vec()),
         "V_AV1" => (VideoCodec::Av1, private.to_vec()),
+        "V_MPEG2" | "V_MPEG1" => (VideoCodec::Mpeg2, private.to_vec()),
+        "V_MJPEG" => (VideoCodec::Mjpeg, private.to_vec()),
         "V_MS/VFW/FOURCC" => {
             if private.len() >= 20 {
                 let fourcc = &private[16..20];
@@ -1429,6 +1431,8 @@ fn map_mkv_video_codec(codec_id: &str, private: &[u8]) -> (VideoCodec, Vec<u8>) 
                     b"HEVC" | b"hevc" | b"H265" | b"h265" => VideoCodec::Hevc,
                     b"VP80" => VideoCodec::Vp8,
                     b"VP90" => VideoCodec::Vp9,
+                    b"MPG2" | b"mpg2" | b"MPEG" | b"mpeg" => VideoCodec::Mpeg2,
+                    b"MJPG" | b"mjpg" | b"JPEG" | b"jpeg" => VideoCodec::Mjpeg,
                     other => VideoCodec::Unknown(String::from_utf8_lossy(other).to_string()),
                 };
                 (codec, extra)
@@ -1472,7 +1476,17 @@ fn map_mkv_audio_codec(
             (AudioCodec::Flac, extra, 0, 0)
         }
         "A_ALAC" => (AudioCodec::Alac, private.to_vec(), 0, 0),
-        "A_PCM/INT/LIT" => (AudioCodec::PcmSignedLe { bits }, Vec::new(), 0, 0),
+        "A_PCM/INT/LIT" => (
+            if bits == 8 {
+                AudioCodec::PcmUnsigned8
+            } else {
+                AudioCodec::PcmSignedLe { bits }
+            },
+            Vec::new(),
+            0,
+            0,
+        ),
+        "A_PCM/INT/BIG" => (AudioCodec::PcmSignedBe { bits }, Vec::new(), 0, 0),
         "A_PCM/FLOAT/IEEE" => (AudioCodec::PcmFloatLe { bits }, Vec::new(), 0, 0),
         "A_MS/ACM" if private.len() >= 18 => {
             let tag = u16::from_le_bytes([private[0], private[1]]);
@@ -1486,7 +1500,15 @@ fn map_mkv_audio_codec(
                 0x0162 => AudioCodec::WmaPro,
                 0x2000 => AudioCodec::Ac3,
                 0x0055 => AudioCodec::Mp3,
-                0x0001 => AudioCodec::PcmSignedLe { bits },
+                0x0001 => {
+                    if bits == 8 {
+                        AudioCodec::PcmUnsigned8
+                    } else {
+                        AudioCodec::PcmSignedLe { bits }
+                    }
+                }
+                0x0002 => AudioCodec::AdpcmMs,
+                0x0011 => AudioCodec::AdpcmIma,
                 _ => AudioCodec::Unknown(format!("ACM 0x{tag:04x}")),
             };
             (codec, extra, block_align, avg_bytes * 8)

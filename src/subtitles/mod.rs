@@ -159,6 +159,29 @@ impl SubtitleTrack {
             return Ok(track);
         }
 
+        if ext.as_deref() == Some("idx") {
+            let decoded = vobsub::parse_idx_sub_files(path)?;
+            let cues = decoded
+                .into_iter()
+                .map(|(start_ns, end_ns, bmp)| SubtitleCue {
+                    start_ns,
+                    end_ns,
+                    alignment: SubAlignment::BottomCenter,
+                    lines: Vec::new(),
+                    bitmap: Some(bmp),
+                })
+                .collect();
+            return Ok(Self {
+                label,
+                source_track_id: None,
+                codec: SubtitleCodec::VobSub,
+                cues,
+                ass_styles: HashMap::new(),
+                pgs_dec: None,
+                vobsub_dec: None,
+            });
+        }
+
         let text = decode_subtitle_bytes(&raw);
 
         let (codec, cues, ass_styles) = if ext.as_deref() == Some("ass")
@@ -367,7 +390,7 @@ pub fn discover_sidecar_subtitles(video_path: &Path) -> Vec<PathBuf> {
                 .extension()
                 .and_then(|e| e.to_str())
                 .map(|s| s.to_ascii_lowercase());
-            if !matches!(ext.as_deref(), Some("srt" | "vtt" | "ass" | "ssa" | "sup")) {
+            if !matches!(ext.as_deref(), Some("srt" | "vtt" | "ass" | "ssa" | "sup" | "idx")) {
                 continue;
             }
             if let Some(sub_stem) = p.file_stem().and_then(|s| s.to_str()) {

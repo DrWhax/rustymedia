@@ -502,12 +502,20 @@ fn parse_strl<R: Read + Seek>(
                 Vec::new()
             };
             let codec = match format_tag {
-                0x0001 => AudioCodec::PcmSignedLe {
-                    bits: bits_per_sample.max(16),
-                },
+                0x0001 => {
+                    if bits_per_sample == 8 {
+                        AudioCodec::PcmUnsigned8
+                    } else {
+                        AudioCodec::PcmSignedLe {
+                            bits: bits_per_sample.max(16),
+                        }
+                    }
+                }
+                0x0002 => AudioCodec::AdpcmMs,
                 0x0003 => AudioCodec::PcmFloatLe {
                     bits: bits_per_sample.max(32),
                 },
+                0x0011 => AudioCodec::AdpcmIma,
                 0x0050 => AudioCodec::Mp2,
                 0x0055 => AudioCodec::Mp3,
                 0x00FF => AudioCodec::Aac,
@@ -554,6 +562,8 @@ fn map_video_fourcc(cc: [u8; 4]) -> Option<VideoCodec> {
         b"VP80" => Some(VideoCodec::Vp8),
         b"VP90" => Some(VideoCodec::Vp9),
         b"AV01" => Some(VideoCodec::Av1),
+        b"MPG2" | b"MPEG" | b"MP2V" => Some(VideoCodec::Mpeg2),
+        b"MJPG" | b"JPEG" | b"DMB1" | b"LJPG" => Some(VideoCodec::Mjpeg),
         b"WMV2" => Some(VideoCodec::Wmv2),
         b"WMV3" => Some(VideoCodec::Wmv3),
         b"WVC1" => Some(VideoCodec::Vc1),

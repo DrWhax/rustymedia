@@ -714,12 +714,14 @@ fn parse_pmt(sec: &[u8]) -> Vec<(u16, StreamKind, Option<String>)> {
 
         let lang = parse_iso639_lang(descs);
         let kind = match stream_type {
+            0x01 | 0x02 => Some(StreamKind::Video(VideoCodec::Mpeg2)),
             0x1B => Some(StreamKind::Video(VideoCodec::H264)),
             0x24 => Some(StreamKind::Video(VideoCodec::Hevc)),
             0xEA => Some(StreamKind::Video(VideoCodec::Vc1)),
             0x0F => Some(StreamKind::Audio(AudioCodec::Aac)),
             0x03 => Some(StreamKind::Audio(AudioCodec::Mp2)),
             0x04 => Some(StreamKind::Audio(AudioCodec::Mp3)),
+            0x80 => Some(StreamKind::Audio(AudioCodec::BlurayLpcm)),
             0x81 => Some(StreamKind::Audio(AudioCodec::Ac3)),
             0x84 | 0x87 => Some(StreamKind::Audio(AudioCodec::Eac3)),
             0x90 => Some(StreamKind::Subtitle(SubtitleCodec::Pgs)),
@@ -854,7 +856,11 @@ fn inspect_probe_pes(
                 }
             }
             if !video_dims.contains_key(&track.pid) {
-                if let Some((w, h, color)) =
+                if *codec == VideoCodec::Mpeg2 {
+                    if let Some((w, h, _)) = super::mpegps::probe_mpeg2_seq_header(payload) {
+                        video_dims.insert(track.pid, (w, h, ColorInfo::default()));
+                    }
+                } else if let Some((w, h, color)) =
                     crate::video::bitstream::parse_sps_info(codec.clone(), payload)
                 {
                     if w > 0 && h > 0 {
@@ -1054,6 +1060,11 @@ fn is_annex_b_keyframe(codec: &VideoCodec, data: &[u8]) -> bool {
             match codec {
                 VideoCodec::H264 if (b & 0x1F) == 5 => return true,
                 VideoCodec::Hevc if matches!((b >> 1) & 0x3F, 16..=21) => return true,
+                VideoCodec::Mpeg2 if b == 0x00 && i + sc + 2 < data.len() => {
+                    if ((data[i + sc + 2] >> 3) & 0x07) == 1 {
+                        return true;
+                    }
+                }
                 _ => {}
             }
             i += sc + 1;

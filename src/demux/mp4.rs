@@ -955,6 +955,10 @@ fn parse_stsd<R: Read + Seek>(
                 tb.video_codec = Some(VideoCodec::Av1);
                 parse_visual_sample_entry(r, ds, be, tb, b"av1C")?;
             }
+            b"jpeg" | b"mjpa" | b"mjpb" => {
+                tb.video_codec = Some(VideoCodec::Mjpeg);
+                parse_visual_sample_entry(r, ds, be, tb, b"____")?;
+            }
             b"mp4a" => {
                 tb.audio_codec = Some(AudioCodec::Aac);
                 parse_audio_sample_entry(r, ds, be, tb)?;
@@ -987,8 +991,32 @@ fn parse_stsd<R: Read + Seek>(
                 tb.audio_codec = Some(AudioCodec::PcmSignedLe { bits: 16 });
                 parse_audio_sample_entry(r, ds, be, tb)?;
             }
+            b"twos" => {
+                tb.audio_codec = Some(AudioCodec::PcmSignedBe { bits: 16 });
+                parse_audio_sample_entry(r, ds, be, tb)?;
+            }
+            b"in24" => {
+                tb.audio_codec = Some(AudioCodec::PcmSignedBe { bits: 24 });
+                parse_audio_sample_entry(r, ds, be, tb)?;
+            }
+            b"in32" => {
+                tb.audio_codec = Some(AudioCodec::PcmSignedBe { bits: 32 });
+                parse_audio_sample_entry(r, ds, be, tb)?;
+            }
+            b"raw " => {
+                tb.audio_codec = Some(AudioCodec::PcmUnsigned8);
+                parse_audio_sample_entry(r, ds, be, tb)?;
+            }
             b"fl32" => {
                 tb.audio_codec = Some(AudioCodec::PcmFloatLe { bits: 32 });
+                parse_audio_sample_entry(r, ds, be, tb)?;
+            }
+            b"ms\x00\x02" => {
+                tb.audio_codec = Some(AudioCodec::AdpcmMs);
+                parse_audio_sample_entry(r, ds, be, tb)?;
+            }
+            b"ms\x00\x11" | b"ima4" => {
+                tb.audio_codec = Some(AudioCodec::AdpcmIma);
                 parse_audio_sample_entry(r, ds, be, tb)?;
             }
             b"tx3g" => {

@@ -520,6 +520,9 @@ impl Player {
         if self.preroll_buffering {
             return Duration::from_millis(4);
         }
+        if self.info.video_tracks.is_empty() {
+            return Duration::from_millis(100);
+        }
         let clock_ns = self.position_ns();
         let next_pts = self
             .shared
@@ -657,7 +660,7 @@ impl Player {
         }
 
         // Always show the very first frame immediately (including after a seek while paused)
-        if self.current_frame.is_none() {
+        if !self.info.video_tracks.is_empty() && self.current_frame.is_none() {
             if let Some(frame) = st.video_queue.pop_front() {
                 if self.clock_base_ns == 0 && frame.pts_ns > 0 {
                     self.clock_base_ns = frame.pts_ns;
