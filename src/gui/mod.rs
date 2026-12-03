@@ -9,6 +9,7 @@ use crate::platform::{PlatformBridge, PlatformCmd, PlaybackSnapshot};
 use crate::player::Player;
 use crate::playlist::{Playlist, RepeatMode, is_subtitle_file};
 use crate::subtitles::{SubAlignment, SubtitleCue};
+use crate::thumbs::Thumbnailer;
 use crate::video::DecodePreference;
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Key, Pos2, Rect, Sense, Shape, Stroke, Vec2,
@@ -102,6 +103,9 @@ struct RustyMediaApp {
 
     state: AppState,
     platform: PlatformBridge,
+    egui_ctx: egui::Context,
+    thumbnailer: Option<Thumbnailer>,
+    thumb_tex: Option<(i64, egui::TextureHandle)>,
     pgs_tex: Option<(u64, egui::TextureHandle)>,
     cover_tex: Option<egui::TextureHandle>,
     cover_art_url: Option<String>,
@@ -168,6 +172,9 @@ impl RustyMediaApp {
             show_queue: false,
             state: saved_state,
             platform: PlatformBridge::start(move || wake_ctx.request_repaint()),
+            egui_ctx: cc.egui_ctx.clone(),
+            thumbnailer: None,
+            thumb_tex: None,
             pgs_tex: None,
             cover_tex: None,
             cover_art_url: None,
@@ -329,6 +336,19 @@ impl RustyMediaApp {
                     crate::platform::write_cover_art_temp(p.info.cover_art.as_deref());
                 self.cover_tex = None;
                 self.cover_art_dirty = p.info.cover_art.is_some();
+                self.thumb_tex = None;
+                self.thumbnailer = if !p.info.video_tracks.is_empty() && p.duration_secs() > 1.0 {
+                    let wake = self.egui_ctx.clone();
+                    Some(Thumbnailer::new(
+                        item.path.clone(),
+                        p.duration_secs(),
+                        self.decode_pref,
+                        self.render_node.clone(),
+                        move || wake.request_repaint(),
+                    ))
+                } else {
+                    None
+                };
                 self.playlist.set_current(idx);
                 self.playlist
                     .update_current_metadata(title.as_deref(), dur);
@@ -818,6 +838,7 @@ impl RustyMediaApp {
 impl eframe::App for RustyMediaApp {
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
         self.save_active_position();
+        self.thumbnailer = None;
         self.player = None;
         if let Some(gl) = gl {
             if let Ok(mut guard) = self.gl_renderer.lock() {
@@ -1924,6 +1945,7 @@ impl RustyMediaApp {
         let mut want_next = false;
         let mut want_fullscreen = false;
         let mut toggle_subs_popover = false;
+        let mut hover_preview: Option<(f32, f64, String)> = None;
         let multi_queue = self.playlist.len() > 1;
 
         egui::Area::new(egui::Id::unique("bottom_bar"))
@@ -2046,28 +2068,22 @@ impl RustyMediaApp {
                 };
                 pnt.circle_filled(Pos2::new(fill_x, track_y), thumb_r, Color32::WHITE);
 
-                // Hover time + chapter hint
-                if let Some(hover) = scrub_resp.hover_pos() {
+                // Hover / scrub preview coordinates + chapter hint (rendered above bottom bar)
+                let preview_ptr = if self.scrubbing {
+                    scrub_resp.interact_pointer_pos().or(scrub_resp.hover_pos())
+                } else {
+                    scrub_resp.hover_pos()
+                };
+                if let Some(hover) = preview_ptr {
                     let hfrac = ((hover.x - track_rect.min.x) / track_rect.width().max(1.0))
                         .clamp(0.0, 1.0) as f64;
                     let hsecs = hfrac * dur;
                     let hint = if let Some((_, ch)) = p.chapter_at_secs(hsecs) {
-                        format!("{}  ·  {}", format_time(hsecs), truncate_str(&ch.title, 34))
+                        format!("{}  ·  {}", format_time(hsecs), truncate_str(&ch.title, 26))
                     } else {
                         format_time(hsecs)
                     };
-                    let galley = pnt.layout_no_wrap(hint, FontId::monospace(11.0), Color32::WHITE);
-                    let hpad = Vec2::new(6.0, 3.0);
-                    let hx = hover.x.clamp(
-                        track_rect.min.x + galley.size().x * 0.5 + hpad.x,
-                        track_rect.max.x - galley.size().x * 0.5 - hpad.x,
-                    );
-                    let hbox = Rect::from_center_size(
-                        Pos2::new(hx, bar_rect.min.y - 14.0),
-                        galley.size() + hpad * 2.0,
-                    );
-                    pnt.rect_filled(hbox, CornerRadius::same(4), BG_POPUP);
-                    pnt.galley(hbox.min + hpad, galley, Color32::WHITE);
+                    hover_preview = Some((hover.x, hsecs, hint));
                 }
 
                 if scrub_resp.drag_started() || scrub_resp.clicked() {
@@ -2316,6 +2332,79 @@ impl RustyMediaApp {
                     toggle_subs_popover = true;
                 }
             });
+
+        if let Some((hover_x, hsecs, hint)) = hover_preview {
+            let thumb = self
+                .thumbnailer
+                .as_mut()
+                .and_then(|t| t.get_or_request(hsecs));
+            if let Some(ref img) = thumb {
+                let need_upload = self
+                    .thumb_tex
+                    .as_ref()
+                    .is_none_or(|(b, _)| *b != img.bucket);
+                if need_upload {
+                    let color_img = egui::ColorImage::from_rgba_unmultiplied(
+                        [img.width as usize, img.height as usize],
+                        &img.rgba,
+                    );
+                    let tex = ctx.load_texture(
+                        "seekbar_thumb",
+                        color_img,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    self.thumb_tex = Some((img.bucket, tex));
+                }
+            }
+
+            let thumb_sz = self
+                .thumb_tex
+                .as_ref()
+                .filter(|_| thumb.is_some())
+                .map(|(_, t)| t.resolution_vec2());
+            let card_w = thumb_sz
+                .map(|s| s.x.max(120.0) + 8.0)
+                .unwrap_or_else(|| (hint.len() as f32 * 7.2 + 16.0).clamp(58.0, 260.0));
+            let card_h = thumb_sz.map(|s| s.y + 26.0).unwrap_or(24.0);
+            let cx = hover_x.clamp(
+                full_rect.min.x + 12.0 + card_w * 0.5,
+                full_rect.max.x - 12.0 - card_w * 0.5,
+            );
+            let card_pos = Pos2::new(cx - card_w * 0.5, (bar_rect.min.y - card_h - 8.0).max(8.0));
+
+            egui::Area::new(egui::Id::unique("thumb_preview"))
+                .order(egui::Order::Foreground)
+                .interactable(false)
+                .fixed_pos(card_pos)
+                .show(ctx, |ui| {
+                    egui::Frame::NONE
+                        .fill(BG_POPUP)
+                        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(egui::Margin::same(4))
+                        .show(ui, |ui| {
+                            ui.vertical_centered(|ui| {
+                                if let (Some(_), Some((_, tex))) = (&thumb, &self.thumb_tex) {
+                                    let sz = tex.resolution_vec2();
+                                    let (rect, _) =
+                                        ui.allocate_exact_size(sz, Sense::hover());
+                                    ui.painter().image(
+                                        tex.id(),
+                                        rect,
+                                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                        Color32::WHITE,
+                                    );
+                                    ui.add_space(3.0);
+                                }
+                                ui.label(
+                                    egui::RichText::new(hint)
+                                        .font(FontId::monospace(11.0))
+                                        .color(Color32::WHITE),
+                                );
+                            });
+                        });
+                });
+        }
 
         if want_toggle_queue {
             self.show_queue = !self.show_queue;

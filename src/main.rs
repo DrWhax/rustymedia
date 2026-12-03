@@ -6,6 +6,7 @@ mod platform;
 mod player;
 mod playlist;
 mod subtitles;
+mod thumbs;
 mod video;
 
 use anyhow::{Context, Result};
