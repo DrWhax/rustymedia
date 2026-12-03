@@ -6,5 +6,5 @@ Exec=rustymedia --reuse %F
 Icon=video-x-generic
 Terminal=false
 Categories=AudioVideo;Video;Player;
-MimeType=video/mp4;video/x-matroska;video/webm;video/x-ms-wmv;video/x-ms-asf;video/quicktime;video/x-m4v;audio/x-mpegurl;application/vnd.apple.mpegurl;
+MimeType=video/mp4;video/x-matroska;video/webm;video/x-ms-wmv;video/x-ms-asf;video/quicktime;video/x-m4v;video/mp2t;video/x-msvideo;audio/x-mpegurl;application/vnd.apple.mpegurl;
 StartupWMClass=RustyMedia

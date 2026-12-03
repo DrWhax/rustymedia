@@ -77,7 +77,7 @@ impl AppState {
             match k.trim() {
                 "volume" => {
                     if let Ok(val) = v.trim().parse::<f32>() {
-                        st.volume = val.clamp(0.0, 1.5);
+                        st.volume = val.clamp(0.0, 2.0);
                     }
                 }
                 "muted" => st.muted = v.trim() == "true",
@@ -122,7 +122,7 @@ impl AppState {
 
     pub fn serialize(&self) -> String {
         let mut out = String::new();
-        out.push_str(&format!("volume={:.3}\n", self.volume.clamp(0.0, 1.5)));
+        out.push_str(&format!("volume={:.3}\n", self.volume.clamp(0.0, 2.0)));
         out.push_str(&format!("muted={}\n", self.muted));
         out.push_str(&format!("subtitle_enabled={}\n", self.subtitle_enabled));
         out.push_str(&format!(

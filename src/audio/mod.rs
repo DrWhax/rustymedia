@@ -394,14 +394,13 @@ impl AudioDecoder for Ac3AudioDecoder {
 }
 
 // ============================================================================
-// Linear Resampler + Channel Mixer -> Device Format
+// Linear Resampler + Channel Mixer -> Device Format (1.0x pitch-neutral)
 // ============================================================================
 
 pub fn convert_audio_chunk(
     chunk: &AudioChunk,
     dst_rate: u32,
     dst_channels: u16,
-    speed: f32,
 ) -> Vec<f32> {
     let src_ch = chunk.channels.max(1) as usize;
     let dst_ch = dst_channels.max(1) as usize;
@@ -410,8 +409,7 @@ pub fn convert_audio_chunk(
         return Vec::new();
     }
 
-    let eff_src_rate = chunk.sample_rate.max(1) as f64 * (speed as f64).clamp(0.25, 4.0);
-    let ratio = eff_src_rate / dst_rate.max(1) as f64;
+    let ratio = chunk.sample_rate.max(1) as f64 / dst_rate.max(1) as f64;
     let dst_frames = ((src_frames as f64) / ratio).round().max(1.0) as usize;
 
     let mut out = Vec::with_capacity(dst_frames * dst_ch);
@@ -462,6 +460,203 @@ pub fn convert_audio_chunk(
 }
 
 // ============================================================================
+// Pure-Rust WSOLA Pitch-Preserving Time Stretcher
+// ============================================================================
+
+struct WsolaStretcher {
+    channels: usize,
+    /// Full Hann window length in frames (even, ~40 ms).
+    win: usize,
+    /// Synthesis hop in frames (`win / 2`, ~20 ms, COLA-exact for Hann).
+    syn_hop: usize,
+    /// Cross-correlation search radius in frames (~12 ms).
+    tolerance: usize,
+    /// Precomputed periodic Hann window (`win` elements).
+    hann: Vec<f32>,
+    /// Unconsumed interleaved input frames at device sample rate.
+    in_buf: Vec<f32>,
+    /// Second half of the previous chosen grain (`syn_hop * channels` samples).
+    prev_tail: Vec<f32>,
+    /// Fractional next nominal analysis frame index inside `in_buf`.
+    analysis_pos: f64,
+    initialized: bool,
+}
+
+impl WsolaStretcher {
+    fn new(sample_rate: u32, channels: u16) -> Self {
+        let sr = sample_rate.max(8000) as usize;
+        let ch = channels.max(1) as usize;
+        let mut win = (sr * 40 / 1000).max(256);
+        if win % 2 != 0 {
+            win += 1;
+        }
+        let syn_hop = win / 2;
+        let tolerance = (sr * 12 / 1000).max(64).min(syn_hop);
+        let hann = (0..win)
+            .map(|i| 0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32 / win as f32).cos()))
+            .collect();
+        Self {
+            channels: ch,
+            win,
+            syn_hop,
+            tolerance,
+            hann,
+            in_buf: Vec::with_capacity((win + tolerance * 4) * ch),
+            prev_tail: vec![0.0; syn_hop * ch],
+            analysis_pos: 0.0,
+            initialized: false,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.in_buf.clear();
+        self.prev_tail.fill(0.0);
+        self.analysis_pos = 0.0;
+        self.initialized = false;
+    }
+
+    fn process(&mut self, input: &[f32], speed: f32) -> Vec<f32> {
+        let speed = speed.clamp(0.25, 4.0);
+        if (speed - 1.0).abs() < 0.01 {
+            // 1.0x fast path: zero latency and zero CPU overhead
+            if !self.in_buf.is_empty() || self.initialized {
+                let mut out = Vec::with_capacity(self.in_buf.len() + input.len());
+                if !self.in_buf.is_empty() {
+                    let start_frame = (self.analysis_pos.floor() as usize)
+                        .min(self.in_buf.len() / self.channels);
+                    out.extend_from_slice(&self.in_buf[start_frame * self.channels..]);
+                }
+                self.reset();
+                out.extend_from_slice(input);
+                return out;
+            }
+            return input.to_vec();
+        }
+
+        self.in_buf.extend_from_slice(input);
+        let ch = self.channels;
+        let mut out = Vec::with_capacity(((input.len() as f32 / speed) as usize) + self.syn_hop * ch);
+
+        if !self.initialized {
+            let total_frames = self.in_buf.len() / ch;
+            if total_frames < self.win {
+                return out;
+            }
+            // Emit the first `syn_hop` frames directly and seed `prev_tail` with the next `syn_hop`
+            out.extend_from_slice(&self.in_buf[..self.syn_hop * ch]);
+            self.prev_tail
+                .copy_from_slice(&self.in_buf[self.syn_hop * ch..self.win * ch]);
+            self.analysis_pos = self.syn_hop as f64 * speed as f64;
+            self.initialized = true;
+        }
+
+        loop {
+            let total_frames = self.in_buf.len() / ch;
+            let nom = self.analysis_pos.round() as isize;
+            let min_cand = (nom - self.tolerance as isize).max(0) as usize;
+            let max_cand = (nom + self.tolerance as isize).max(0) as usize;
+            if max_cand + self.win > total_frames {
+                break;
+            }
+
+            let best = self.find_best_offset(min_cand, max_cand);
+
+            // Overlap-add `prev_tail` (falling Hann half) with `in_buf[best..best+syn_hop]` (rising Hann half)
+            let base = best * ch;
+            for i in 0..self.syn_hop {
+                let w_in = self.hann[i];
+                let w_prev = self.hann[self.syn_hop + i];
+                let pi = i * ch;
+                let bi = base + pi;
+                for c in 0..ch {
+                    out.push(self.prev_tail[pi + c] * w_prev + self.in_buf[bi + c] * w_in);
+                }
+            }
+
+            // Save second half of chosen grain as the next overlap tail / correlation target
+            let tail_start = (best + self.syn_hop) * ch;
+            let tail_end = (best + self.win) * ch;
+            self.prev_tail
+                .copy_from_slice(&self.in_buf[tail_start..tail_end]);
+
+            self.analysis_pos += self.syn_hop as f64 * speed as f64;
+
+            // Compact consumed prefix periodically so `in_buf` stays bounded
+            let safe_drop = (self.analysis_pos.floor() as isize - self.tolerance as isize - 4)
+                .max(0) as usize;
+            if safe_drop >= self.win {
+                self.in_buf.drain(..safe_drop * ch);
+                self.analysis_pos -= safe_drop as f64;
+            }
+        }
+
+        out
+    }
+
+    /// Coarse-to-fine normalized cross-correlation against `prev_tail` on mono-summed samples.
+    fn find_best_offset(&self, min_cand: usize, max_cand: usize) -> usize {
+        let ch = self.channels;
+        // Decimate correlation stride slightly for speed while preserving phase accuracy
+        let sample_step = 4usize;
+        let eval_score = |cand: usize| -> f32 {
+            let mut dot = 0.0f32;
+            let mut energy = 1e-6f32;
+            let base = cand * ch;
+            let mut i = 0;
+            while i < self.syn_hop {
+                let pi = i * ch;
+                let bi = base + pi;
+                let mut a = 0.0f32;
+                let mut b = 0.0f32;
+                for c in 0..ch {
+                    a += self.prev_tail[pi + c];
+                    b += self.in_buf[bi + c];
+                }
+                dot += a * b;
+                energy += b * b;
+                i += sample_step;
+            }
+            dot / energy.sqrt()
+        };
+
+        let mut best_pos = min_cand;
+        let mut best_score = f32::NEG_INFINITY;
+        let mut cand = min_cand;
+        while cand <= max_cand {
+            let sc = eval_score(cand);
+            if sc > best_score {
+                best_score = sc;
+                best_pos = cand;
+            }
+            cand += 3;
+        }
+        // Fine ±2 refinement around coarse peak
+        let fine_lo = best_pos.saturating_sub(2).max(min_cand);
+        let fine_hi = (best_pos + 2).min(max_cand);
+        for c in fine_lo..=fine_hi {
+            let sc = eval_score(c);
+            if sc > best_score {
+                best_score = sc;
+                best_pos = c;
+            }
+        }
+        best_pos
+    }
+}
+
+/// Transparent linear pass below 0.85, smooth `tanh` soft-knee limiting approaching ±1.0.
+#[inline]
+fn soft_limit(x: f32) -> f32 {
+    let ax = x.abs();
+    if ax <= 0.85 {
+        x
+    } else {
+        let over = (ax - 0.85) / 0.15;
+        x.signum() * (0.85 + 0.15 * over.tanh())
+    }
+}
+
+// ============================================================================
 // CPAL Live Audio Output + Master Clock
 // ============================================================================
 
@@ -483,6 +678,7 @@ pub struct AudioOutput {
     pub sample_rate: u32,
     pub channels: u16,
     state: Arc<Mutex<AudioBufferState>>,
+    stretcher: Mutex<WsolaStretcher>,
     paused: Arc<AtomicBool>,
     muted: Arc<AtomicBool>,
     night_mode: Arc<AtomicBool>,
@@ -511,6 +707,7 @@ impl AudioOutput {
                 sample_rate: 48000,
                 channels: 2,
                 state,
+                stretcher: Mutex::new(WsolaStretcher::new(48000, 2)),
                 paused,
                 muted,
                 night_mode,
@@ -527,6 +724,7 @@ impl AudioOutput {
                     sample_rate: 48000,
                     channels: 2,
                     state,
+                    stretcher: Mutex::new(WsolaStretcher::new(48000, 2)),
                     paused,
                     muted,
                     night_mode,
@@ -594,6 +792,7 @@ impl AudioOutput {
                     sample_rate,
                     channels,
                     state,
+                    stretcher: Mutex::new(WsolaStretcher::new(sample_rate, channels)),
                     paused,
                     muted,
                     night_mode,
@@ -628,6 +827,7 @@ impl AudioOutput {
             sample_rate,
             channels,
             state,
+            stretcher: Mutex::new(WsolaStretcher::new(sample_rate, channels)),
             paused,
             muted,
             night_mode,
@@ -667,6 +867,9 @@ impl AudioOutput {
             g.queue.clear();
             g.clock_valid = false;
         }
+        if let Ok(mut s) = self.stretcher.lock() {
+            s.reset();
+        }
     }
 
     pub fn queued_duration_ms(&self) -> u64 {
@@ -679,7 +882,14 @@ impl AudioOutput {
     }
 
     pub fn push_chunk(&self, chunk: &AudioChunk, speed: f32) {
-        let converted = convert_audio_chunk(chunk, self.sample_rate, self.channels, speed);
+        let base = convert_audio_chunk(chunk, self.sample_rate, self.channels);
+        if base.is_empty() {
+            return;
+        }
+        let converted = match self.stretcher.lock() {
+            Ok(mut st) => st.process(&base, speed),
+            Err(_) => base,
+        };
         if converted.is_empty() {
             return;
         }
@@ -754,7 +964,7 @@ fn fill_audio_buffer(
                 let comp_gain = (target / env.max(0.035)).clamp(0.45, 2.8);
                 s = (s * comp_gain).tanh();
             }
-            *dst = (s * gain).clamp(-1.0, 1.0);
+            *dst = soft_limit(s * gain);
             written += 1;
         } else {
             *dst = 0.0;
@@ -767,5 +977,57 @@ fn fill_audio_buffer(
         let delta_ns =
             ((frames_played as f64 / sample_rate.max(1) as f64) * 1e9 * g.speed as f64) as i64;
         g.clock_pts_ns += delta_ns;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_wsola_preserves_pitch_and_duration() {
+        let sr = 48_000u32;
+        let freq = 440.0f32;
+        let total_frames = sr as usize; // 1.0s mono sine
+        let sine: Vec<f32> = (0..total_frames)
+            .map(|i| (2.0 * std::f32::consts::PI * freq * i as f32 / sr as f32).sin() * 0.5)
+            .collect();
+
+        // Count rising zero-crossings per second (fundamental frequency estimate)
+        let estimate_hz = |samples: &[f32]| -> f32 {
+            let mut crossings = 0usize;
+            for w in samples.windows(2) {
+                if w[0] <= 0.0 && w[1] > 0.0 {
+                    crossings += 1;
+                }
+            }
+            crossings as f32 * sr as f32 / samples.len().max(1) as f32
+        };
+
+        for &speed in &[1.5f32, 0.75f32] {
+            let mut wsola = WsolaStretcher::new(sr, 1);
+            let mut out = Vec::new();
+            for chunk in sine.chunks(1024) {
+                out.extend_from_slice(&wsola.process(chunk, speed));
+            }
+            let expected_len = (total_frames as f32 / speed) as usize;
+            let len_err = (out.len() as isize - expected_len as isize).unsigned_abs();
+            // Within 2 window hops of ideal length
+            assert!(
+                len_err < 4096,
+                "speed={speed}: got {} frames, expected ~{expected_len}",
+                out.len()
+            );
+            let hz = estimate_hz(&out[2000..out.len().saturating_sub(2000)]);
+            assert!(
+                (hz - freq).abs() < 15.0,
+                "speed={speed}: pitch shifted to {hz:.1} Hz (expected ~{freq} Hz)"
+            );
+        }
+
+        // Soft limiter stays linear below 0.85 and smoothly caps boosted audio under 1.0
+        assert!((soft_limit(0.5) - 0.5).abs() < 1e-6);
+        assert!(soft_limit(1.8) > 0.95 && soft_limit(1.8) <= 1.0);
+        assert!(soft_limit(-1.8) < -0.95 && soft_limit(-1.8) >= -1.0);
     }
 }

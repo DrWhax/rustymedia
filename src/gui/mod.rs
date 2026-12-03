@@ -17,7 +17,7 @@ use eframe::egui_glow;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use video_gl::VideoGlRenderer;
+use video_gl::{VideoEq, VideoGlRenderer};
 
 const BG_BAR: Color32 = Color32::from_rgba_premultiplied(6, 6, 6, 236);
 const BG_PANEL: Color32 = Color32::from_rgb(16, 16, 16);
@@ -106,6 +106,7 @@ struct RustyMediaApp {
     aspect_mode: AspectMode,
     manual_rotation_deg: u16,
     hq_scaling: bool,
+    video_eq: VideoEq,
     pending_screenshot: Option<PathBuf>,
     screenshot_result: Arc<Mutex<Option<Result<String, String>>>>,
 
@@ -167,6 +168,7 @@ impl RustyMediaApp {
             aspect_mode: AspectMode::Fit,
             manual_rotation_deg: 0,
             hq_scaling,
+            video_eq: VideoEq::default(),
             pending_screenshot: None,
             screenshot_result: Arc::new(Mutex::new(None)),
             gl_renderer,
@@ -365,7 +367,10 @@ impl RustyMediaApp {
             .set_title(if append { "Add to Queue" } else { "Open File" })
             .add_filter(
                 "Media & Playlists",
-                &["mp4", "m4v", "mov", "mkv", "webm", "wmv", "asf", "m3u", "m3u8"],
+                &[
+                    "mp4", "m4v", "mov", "mkv", "webm", "wmv", "asf", "ts", "m2ts", "mts", "avi",
+                    "m3u", "m3u8",
+                ],
             )
             .add_filter("All Files", &["*"])
             .pick_files();
@@ -564,7 +569,7 @@ impl RustyMediaApp {
         if scroll_y.abs() > 1.0 && !over_queue && self.popover == ActivePopover::None {
             if let Some(ref mut p) = self.player {
                 let step = if scroll_y > 0.0 { 0.05 } else { -0.05 };
-                let v = (p.volume() + step).clamp(0.0, 1.5);
+                let v = (p.volume() + step).clamp(0.0, 2.0);
                 p.set_volume(v);
                 self.last_interaction = Instant::now();
                 self.toast(format!("Volume {}%", (v * 100.0).round() as i32));
@@ -607,7 +612,7 @@ impl RustyMediaApp {
                 }
                 Key::ArrowUp => {
                     if let Some(ref mut p) = self.player {
-                        let v = (p.volume() + 0.05).min(1.5);
+                        let v = (p.volume() + 0.05).min(2.0);
                         p.set_volume(v);
                         self.toast(format!("Volume {}%", (v * 100.0).round() as i32));
                     }
@@ -1256,6 +1261,7 @@ impl RustyMediaApp {
         let frame_arc = Arc::clone(frame);
         let color = player.video_color();
         let hq_scale = self.hq_scaling;
+        let video_eq = self.video_eq;
         let screenshot_path = self.pending_screenshot.take();
         let screenshot_result = Arc::clone(&self.screenshot_result);
         let gl_renderer = Arc::clone(&self.gl_renderer);
@@ -1266,7 +1272,7 @@ impl RustyMediaApp {
                 if let Ok(mut guard) = gl_renderer.lock() {
                     if let Some(ref mut renderer) = *guard {
                         renderer.upload_if_needed(gl, &frame_arc, color, generation);
-                        renderer.paint(gl, hq_scale, rotation_deg);
+                        renderer.paint(gl, hq_scale, rotation_deg, video_eq);
                         if let Some(ref path) = screenshot_path {
                             let vp = info.viewport_in_pixels();
                             let res = video_gl::capture_viewport_png(
@@ -1992,7 +1998,7 @@ impl RustyMediaApp {
                 }
                 lx += 20.0;
 
-                let vol_w = 72.0;
+                let vol_w = 80.0;
                 let vol_rect = Rect::from_min_max(
                     Pos2::new(lx, ctrl_y - 10.0),
                     Pos2::new(lx + vol_w, ctrl_y + 10.0),
@@ -2004,20 +2010,28 @@ impl RustyMediaApp {
                 );
                 if vol_resp.clicked() || vol_resp.dragged() {
                     if let Some(ptr) = vol_resp.interact_pointer_pos() {
-                        let vf = ((ptr.x - vol_rect.min.x) / vol_rect.width()).clamp(0.0, 1.0);
+                        let raw = ((ptr.x - vol_rect.min.x) / vol_rect.width()).clamp(0.0, 1.0) * 2.0;
+                        let vf = if (raw - 1.0).abs() < 0.04 { 1.0 } else { raw };
                         p.set_volume(vf);
                     }
                 }
-                let vfrac = if p.is_muted() {
+                let cur_vol = if p.is_muted() {
                     0.0
                 } else {
-                    p.volume().clamp(0.0, 1.0)
+                    p.volume().clamp(0.0, 2.0)
                 };
+                let vfrac = cur_vol * 0.5;
                 let vx = egui::lerp(vol_rect.min.x..=vol_rect.max.x, vfrac);
+                let mid_x = vol_rect.center().x;
                 let vp = ui.painter();
                 vp.line_segment(
                     [Pos2::new(vol_rect.min.x, ctrl_y), Pos2::new(vol_rect.max.x, ctrl_y)],
                     Stroke::new(2.0, TRACK_BG),
+                );
+                // Subtle 100% nominal notch at midpoint (right half is 100–200% soft-clipped boost)
+                vp.line_segment(
+                    [Pos2::new(mid_x, ctrl_y - 3.5), Pos2::new(mid_x, ctrl_y + 3.5)],
+                    Stroke::new(1.0, Color32::from_rgb(110, 110, 110)),
                 );
                 vp.line_segment(
                     [Pos2::new(vol_rect.min.x, ctrl_y), Pos2::new(vx, ctrl_y)],
@@ -2028,6 +2042,15 @@ impl RustyMediaApp {
                     if vol_resp.hovered() || vol_resp.dragged() { 4.8 } else { 3.8 },
                     Color32::WHITE,
                 );
+                if cur_vol > 1.01 {
+                    vp.text(
+                        Pos2::new(vol_rect.max.x + 7.0, ctrl_y),
+                        Align2::LEFT_CENTER,
+                        format!("{}%", (cur_vol * 100.0).round() as i32),
+                        FontId::monospace(10.0),
+                        FG_MUTED,
+                    );
+                }
 
                 // Center cluster: Shuffle | Prev | Circle Play/Pause | Next | Repeat
                 let cx = bar_rect.center().x;
@@ -2254,6 +2277,49 @@ impl RustyMediaApp {
                         ui.add(
                             egui::Slider::new(&mut p.av_sync_offset_ms, -2000..=2000)
                                 .text("A/V (ms)"),
+                        );
+
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("Picture").size(12.0).color(FG_MUTED));
+                            if !self.video_eq.is_neutral() {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("Reset").clicked() {
+                                            self.video_eq = VideoEq::default();
+                                        }
+                                    },
+                                );
+                            }
+                        });
+                        ui.add_space(3.0);
+                        ui.add(
+                            egui::Slider::new(&mut self.video_eq.brightness, -0.5..=0.5)
+                                .text("Bright")
+                                .fixed_decimals(2),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut self.video_eq.contrast, 0.5..=1.5)
+                                .text("Contrast")
+                                .fixed_decimals(2),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut self.video_eq.saturation, 0.0..=2.0)
+                                .text("Satur.")
+                                .fixed_decimals(2),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut self.video_eq.gamma, 0.5..=2.0)
+                                .text("Gamma")
+                                .fixed_decimals(2),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut self.video_eq.sharpen, 0.0..=1.5)
+                                .text("Sharpen")
+                                .fixed_decimals(2),
                         );
 
                         if !p.info.audio_tracks.is_empty() {

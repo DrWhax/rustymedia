@@ -7,7 +7,9 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-const VIDEO_EXTS: &[&str] = &["mp4", "m4v", "mov", "mkv", "webm", "wmv", "asf"];
+const VIDEO_EXTS: &[&str] = &[
+    "mp4", "m4v", "mov", "mkv", "webm", "wmv", "asf", "ts", "m2ts", "mts", "avi",
+];
 const PLAYLIST_EXTS: &[&str] = &["m3u", "m3u8"];
 
 pub fn is_video_file(path: &Path) -> bool {

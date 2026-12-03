@@ -1,6 +1,8 @@
 pub mod asf;
+pub mod avi;
 pub mod mkv;
 pub mod mp4;
+pub mod ts;
 
 use anyhow::{Context, Result, bail};
 use std::fs::File;
@@ -14,6 +16,8 @@ pub enum ContainerFormat {
     Mkv,
     WebM,
     Asf,
+    MpegTs,
+    Avi,
 }
 
 impl std::fmt::Display for ContainerFormat {
@@ -23,6 +27,8 @@ impl std::fmt::Display for ContainerFormat {
             Self::Mkv => write!(f, "MKV"),
             Self::WebM => write!(f, "WebM"),
             Self::Asf => write!(f, "WMV/ASF"),
+            Self::MpegTs => write!(f, "MPEG-TS"),
+            Self::Avi => write!(f, "AVI"),
         }
     }
 }
@@ -331,7 +337,7 @@ const EBML_MAGIC: [u8; 4] = [0x1A, 0x45, 0xDF, 0xA3];
 
 pub fn sniff_container(path: &Path) -> Result<ContainerFormat> {
     let mut f = File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
-    let mut header = [0u8; 32];
+    let mut header = [0u8; 1024];
     let n = f.read(&mut header)?;
     if n >= 16 && header[..16] == ASF_MAGIC {
         return Ok(ContainerFormat::Asf);
@@ -346,8 +352,20 @@ pub fn sniff_container(path: &Path) -> Result<ContainerFormat> {
         }
         return Ok(ContainerFormat::Mkv);
     }
-    if n >= 8 && (&header[4..8] == b"ftyp" || &header[4..8] == b"moov" || &header[4..8] == b"mdat" || &header[4..8] == b"free" || &header[4..8] == b"wide") {
+    if n >= 12 && &header[0..4] == b"RIFF" && &header[8..12] == b"AVI " {
+        return Ok(ContainerFormat::Avi);
+    }
+    if n >= 8
+        && (&header[4..8] == b"ftyp"
+            || &header[4..8] == b"moov"
+            || &header[4..8] == b"mdat"
+            || &header[4..8] == b"free"
+            || &header[4..8] == b"wide")
+    {
         return Ok(ContainerFormat::Mp4);
+    }
+    if ts::detect_ts_layout(&header[..n]).is_some() {
+        return Ok(ContainerFormat::MpegTs);
     }
 
     // Fallback by extension
@@ -361,6 +379,8 @@ pub fn sniff_container(path: &Path) -> Result<ContainerFormat> {
         Some("mkv") => Ok(ContainerFormat::Mkv),
         Some("webm") => Ok(ContainerFormat::WebM),
         Some("wmv" | "asf" | "wma") => Ok(ContainerFormat::Asf),
+        Some("ts" | "m2ts" | "mts") => Ok(ContainerFormat::MpegTs),
+        Some("avi") => Ok(ContainerFormat::Avi),
         _ => bail!("unrecognized container format for {}", path.display()),
     }
 }
@@ -380,6 +400,16 @@ pub fn open_demuxer(path: &Path) -> Result<Box<dyn Demuxer>> {
         }
         ContainerFormat::Asf => {
             let demux = asf::AsfDemuxer::open(path)?;
+            Ok(Box::new(demux))
+        }
+        ContainerFormat::MpegTs => {
+            let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+            let demux = ts::TsDemuxer::open(BufReader::new(file))?;
+            Ok(Box::new(demux))
+        }
+        ContainerFormat::Avi => {
+            let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+            let demux = avi::AviDemuxer::open(BufReader::new(file))?;
             Ok(Box::new(demux))
         }
     }

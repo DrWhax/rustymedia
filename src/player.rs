@@ -419,7 +419,7 @@ impl Player {
     }
 
     pub fn set_volume(&mut self, vol: f32) {
-        self.volume = vol.clamp(0.0, 1.5);
+        self.volume = vol.clamp(0.0, 2.0);
         self.audio_out.set_volume(self.volume);
         if self.volume > 0.0 && self.muted {
             self.muted = false;

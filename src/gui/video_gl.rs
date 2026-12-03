@@ -63,6 +63,10 @@ uniform float u_hdr_peak;
 // 0 = Bilinear, 1 = 5-tap Catmull-Rom Bicubic luma scaling
 uniform int u_hq_scale;
 uniform vec2 u_tex_size;
+// Video EQ: x=brightness [-0.5,0.5], y=contrast [0.5,1.5], z=saturation [0,2], w=gamma [0.5,2]
+uniform vec4 u_eq;
+// Unsharp-mask luma sharpening strength [0.0, 1.5]
+uniform float u_sharpen;
 
 // Visible sub-rectangle inside coded surface (for cropped Y-tiled DMA-BUF surfaces)
 uniform vec2 u_uv_offset;
@@ -156,6 +160,16 @@ void main() {
         v_raw = texture(u_tex_v, uv_c).r;
     }
 
+    if (u_sharpen > 0.001) {
+        vec2 px = 1.0 / max(u_tex_size, vec2(1.0));
+        float n = texture(u_tex_y, clamp(uv_y + vec2(0.0, -px.y), u_uv_min_y, u_uv_max_y)).r;
+        float s = texture(u_tex_y, clamp(uv_y + vec2(0.0,  px.y), u_uv_min_y, u_uv_max_y)).r;
+        float w = texture(u_tex_y, clamp(uv_y + vec2(-px.x, 0.0), u_uv_min_y, u_uv_max_y)).r;
+        float e = texture(u_tex_y, clamp(uv_y + vec2( px.x, 0.0), u_uv_min_y, u_uv_max_y)).r;
+        float blur = 0.25 * (n + s + w + e);
+        y_raw = clamp(y_raw + u_sharpen * (y_raw - blur), 0.0, 1.0);
+    }
+
     float y;
     float u;
     float v;
@@ -218,7 +232,14 @@ void main() {
         rgb = clamp(rgb, 0.0, 1.0);
     }
 
-    frag_color = vec4(rgb, 1.0);
+    if (any(notEqual(u_eq, vec4(0.0, 1.0, 1.0, 1.0)))) {
+        rgb = (rgb - 0.5) * u_eq.y + 0.5 + u_eq.x;
+        float luma = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+        rgb = mix(vec3(luma), rgb, u_eq.z);
+        rgb = pow(clamp(rgb, 0.0, 1.0), vec3(1.0 / max(u_eq.w, 0.1)));
+    }
+
+    frag_color = vec4(clamp(rgb, 0.0, 1.0), 1.0);
 }
 "#;
 
@@ -427,6 +448,42 @@ mod egl_dmabuf {
     unsafe impl Send for OneshotDmabuf {}
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VideoEq {
+    /// Brightness offset in `[-0.5, 0.5]` (0.0 = neutral)
+    pub brightness: f32,
+    /// Contrast multiplier in `[0.5, 1.5]` (1.0 = neutral)
+    pub contrast: f32,
+    /// Saturation multiplier in `[0.0, 2.0]` (1.0 = neutral)
+    pub saturation: f32,
+    /// Gamma exponent in `[0.5, 2.0]` (1.0 = neutral)
+    pub gamma: f32,
+    /// Unsharp-mask luma sharpening strength in `[0.0, 1.5]` (0.0 = off)
+    pub sharpen: f32,
+}
+
+impl Default for VideoEq {
+    fn default() -> Self {
+        Self {
+            brightness: 0.0,
+            contrast: 1.0,
+            saturation: 1.0,
+            gamma: 1.0,
+            sharpen: 0.0,
+        }
+    }
+}
+
+impl VideoEq {
+    pub fn is_neutral(self) -> bool {
+        self.brightness.abs() < 0.005
+            && (self.contrast - 1.0).abs() < 0.005
+            && (self.saturation - 1.0).abs() < 0.005
+            && (self.gamma - 1.0).abs() < 0.005
+            && self.sharpen.abs() < 0.005
+    }
+}
+
 pub struct VideoGlRenderer {
     program: glow::Program,
     vao: glow::VertexArray,
@@ -450,6 +507,8 @@ pub struct VideoGlRenderer {
     u_hdr_peak: Option<glow::UniformLocation>,
     u_hq_scale: Option<glow::UniformLocation>,
     u_tex_size: Option<glow::UniformLocation>,
+    u_eq: Option<glow::UniformLocation>,
+    u_sharpen: Option<glow::UniformLocation>,
     u_rotation: Option<glow::UniformLocation>,
     u_uv_offset: Option<glow::UniformLocation>,
     u_uv_scale: Option<glow::UniformLocation>,
@@ -525,6 +584,8 @@ impl VideoGlRenderer {
             let u_hdr_peak = gl.get_uniform_location(program, "u_hdr_peak");
             let u_hq_scale = gl.get_uniform_location(program, "u_hq_scale");
             let u_tex_size = gl.get_uniform_location(program, "u_tex_size");
+            let u_eq = gl.get_uniform_location(program, "u_eq");
+            let u_sharpen = gl.get_uniform_location(program, "u_sharpen");
             let u_rotation = gl.get_uniform_location(program, "u_rotation");
             let u_uv_offset = gl.get_uniform_location(program, "u_uv_offset");
             let u_uv_scale = gl.get_uniform_location(program, "u_uv_scale");
@@ -567,6 +628,8 @@ impl VideoGlRenderer {
                 u_hdr_peak,
                 u_hq_scale,
                 u_tex_size,
+                u_eq,
+                u_sharpen,
                 u_rotation,
                 u_uv_offset,
                 u_uv_scale,
@@ -984,7 +1047,7 @@ impl VideoGlRenderer {
         self.has_frame = true;
     }
 
-    pub fn paint(&self, gl: &glow::Context, hq_scale: bool, rotation_deg: u16) {
+    pub fn paint(&self, gl: &glow::Context, hq_scale: bool, rotation_deg: u16, eq: VideoEq) {
         if !self.has_frame {
             return;
         }
@@ -1042,6 +1105,14 @@ impl VideoGlRenderer {
             gl.uniform_1_f32(self.u_hdr_peak.as_ref(), peak_nits);
             gl.uniform_1_i32(self.u_hq_scale.as_ref(), i32::from(hq_scale));
             gl.uniform_2_f32(self.u_tex_size.as_ref(), self.tex_size[0], self.tex_size[1]);
+            gl.uniform_4_f32(
+                self.u_eq.as_ref(),
+                eq.brightness,
+                eq.contrast,
+                eq.saturation,
+                eq.gamma,
+            );
+            gl.uniform_1_f32(self.u_sharpen.as_ref(), eq.sharpen);
             gl.uniform_1_i32(self.u_rotation.as_ref(), rot_id);
             gl.uniform_2_f32(self.u_uv_offset.as_ref(), self.uv_offset[0], self.uv_offset[1]);
             gl.uniform_2_f32(self.u_uv_scale.as_ref(), self.uv_scale[0], self.uv_scale[1]);

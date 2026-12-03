@@ -205,36 +205,37 @@ fn has_annex_b_start_code(data: &[u8]) -> bool {
 
 use crate::demux::{ColorInfo, VideoCodec};
 
-/// Extracts VUI color metadata (primaries, transfer, matrix, range) from H.264 (`avcC`/Annex B)
-/// or HEVC (`hvcC`/Annex B) extradata when container color boxes are missing or incomplete.
-pub fn parse_sps_color_info(codec: VideoCodec, extradata: &[u8]) -> Option<ColorInfo> {
-    if extradata.is_empty() {
+/// Extracts `(width, height, Option<ColorInfo>)` from H.264 (`avcC`/Annex B) or HEVC (`hvcC`/Annex B) SPS.
+pub fn parse_sps_info(codec: VideoCodec, data: &[u8]) -> Option<(u32, u32, Option<ColorInfo>)> {
+    if data.is_empty() {
         return None;
     }
     match codec {
         VideoCodec::H264 => {
-            let mut conv = AvccToAnnexB::new(extradata);
+            let mut conv = AvccToAnnexB::new(data);
             let mut annex = Vec::new();
             conv.convert(&[], true, &mut annex);
-            for nal in iter_annex_b_nals(&annex) {
+            let scan = if annex.is_empty() { data } else { &annex };
+            for nal in iter_annex_b_nals(scan) {
                 if !nal.is_empty() && (nal[0] & 0x1F) == 7 {
                     let rbsp = remove_emulation_prevention(&nal[1..]);
-                    if let Some(c) = parse_h264_sps_vui(&rbsp) {
-                        return Some(c);
+                    if let Some(info) = parse_h264_sps(&rbsp) {
+                        return Some(info);
                     }
                 }
             }
             None
         }
         VideoCodec::Hevc => {
-            let mut conv = HvccToAnnexB::new(extradata);
+            let mut conv = HvccToAnnexB::new(data);
             let mut annex = Vec::new();
             conv.convert(&[], true, &mut annex);
-            for nal in iter_annex_b_nals(&annex) {
+            let scan = if annex.is_empty() { data } else { &annex };
+            for nal in iter_annex_b_nals(scan) {
                 if nal.len() > 2 && ((nal[0] >> 1) & 0x3F) == 33 {
                     let rbsp = remove_emulation_prevention(&nal[2..]);
-                    if let Some(c) = parse_hevc_sps_vui(&rbsp) {
-                        return Some(c);
+                    if let Some(info) = parse_hevc_sps(&rbsp) {
+                        return Some(info);
                     }
                 }
             }
@@ -242,6 +243,12 @@ pub fn parse_sps_color_info(codec: VideoCodec, extradata: &[u8]) -> Option<Color
         }
         _ => None,
     }
+}
+
+/// Extracts VUI color metadata (primaries, transfer, matrix, range) from H.264 (`avcC`/Annex B)
+/// or HEVC (`hvcC`/Annex B) extradata when container color boxes are missing or incomplete.
+pub fn parse_sps_color_info(codec: VideoCodec, extradata: &[u8]) -> Option<ColorInfo> {
+    parse_sps_info(codec, extradata).and_then(|(_, _, c)| c)
 }
 
 fn iter_annex_b_nals(data: &[u8]) -> Vec<&[u8]> {
@@ -364,19 +371,21 @@ impl<'a> BitReader<'a> {
     }
 }
 
-fn parse_h264_sps_vui(rbsp: &[u8]) -> Option<ColorInfo> {
+fn parse_h264_sps(rbsp: &[u8]) -> Option<(u32, u32, Option<ColorInfo>)> {
     let mut r = BitReader::new(rbsp);
     let profile_idc = r.u(8)?;
     r.skip(16)?; // constraint flags + level_idc
     let _sps_id = r.ue()?;
 
+    let mut chroma_format_idc = 1u32;
+    let mut separate_colour_plane = false;
     if matches!(
         profile_idc,
         100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
     ) {
-        let chroma_format_idc = r.ue()?;
+        chroma_format_idc = r.ue()?;
         if chroma_format_idc == 3 {
-            r.skip(1)?; // separate_colour_plane_flag
+            separate_colour_plane = r.flag()?;
         }
         let _bit_depth_luma = r.ue()?;
         let _bit_depth_chroma = r.ue()?;
@@ -416,28 +425,40 @@ fn parse_h264_sps_vui(rbsp: &[u8]) -> Option<ColorInfo> {
     }
     let _max_refs = r.ue()?;
     r.skip(1)?; // gaps_in_frame_num_value_allowed_flag
-    let _w_mbs = r.ue()?;
-    let _h_mbs = r.ue()?;
+    let w_mbs = r.ue()? + 1;
+    let h_mbs = r.ue()? + 1;
     let frame_mbs_only = r.flag()?;
     if !frame_mbs_only {
         r.skip(1)?; // mb_adaptive_frame_field_flag
     }
     r.skip(1)?; // direct_8x8_inference_flag
-    if r.flag()? {
-        // frame_cropping_flag
-        let _ = r.ue()?;
-        let _ = r.ue()?;
-        let _ = r.ue()?;
-        let _ = r.ue()?;
-    }
-    if !r.flag()? {
-        // vui_parameters_present_flag
-        return None;
-    }
-    parse_vui_color_block(&mut r)
+    let (crop_l, crop_r, crop_t, crop_b) = if r.flag()? {
+        (r.ue()?, r.ue()?, r.ue()?, r.ue()?)
+    } else {
+        (0, 0, 0, 0)
+    };
+    let (sub_w, sub_h) = if separate_colour_plane || chroma_format_idc == 0 {
+        (1u32, 1u32)
+    } else if chroma_format_idc == 1 {
+        (2, 2)
+    } else if chroma_format_idc == 2 {
+        (2, 1)
+    } else {
+        (1, 1)
+    };
+    let frame_mult = if frame_mbs_only { 1u32 } else { 2u32 };
+    let width = (w_mbs * 16).saturating_sub((crop_l + crop_r) * sub_w);
+    let height = (h_mbs * 16 * frame_mult).saturating_sub((crop_t + crop_b) * sub_h * frame_mult);
+
+    let color = if r.flag().unwrap_or(false) {
+        parse_vui_color_block(&mut r)
+    } else {
+        None
+    };
+    Some((width, height, color))
 }
 
-fn parse_hevc_sps_vui(rbsp: &[u8]) -> Option<ColorInfo> {
+fn parse_hevc_sps(rbsp: &[u8]) -> Option<(u32, u32, Option<ColorInfo>)> {
     let mut r = BitReader::new(rbsp);
     r.skip(4)?; // sps_video_parameter_set_id
     let max_sub_layers_m1 = r.u(3)? as usize;
@@ -468,18 +489,28 @@ fn parse_hevc_sps_vui(rbsp: &[u8]) -> Option<ColorInfo> {
 
     let _sps_id = r.ue()?;
     let chroma_format_idc = r.ue()?;
+    let mut separate_colour_plane = false;
     if chroma_format_idc == 3 {
-        r.skip(1)?; // separate_colour_plane_flag
+        separate_colour_plane = r.flag()?;
     }
-    let _w = r.ue()?;
-    let _h = r.ue()?;
-    if r.flag()? {
-        // conformance_window_flag
-        let _ = r.ue()?;
-        let _ = r.ue()?;
-        let _ = r.ue()?;
-        let _ = r.ue()?;
-    }
+    let coded_w = r.ue()?;
+    let coded_h = r.ue()?;
+    let (crop_l, crop_r, crop_t, crop_b) = if r.flag()? {
+        (r.ue()?, r.ue()?, r.ue()?, r.ue()?)
+    } else {
+        (0, 0, 0, 0)
+    };
+    let (sub_w, sub_h) = if separate_colour_plane || chroma_format_idc == 0 {
+        (1u32, 1u32)
+    } else if chroma_format_idc == 1 {
+        (2, 2)
+    } else if chroma_format_idc == 2 {
+        (2, 1)
+    } else {
+        (1, 1)
+    };
+    let width = coded_w.saturating_sub((crop_l + crop_r) * sub_w);
+    let height = coded_h.saturating_sub((crop_t + crop_b) * sub_h);
     let _bd_luma = r.ue()?;
     let _bd_chroma = r.ue()?;
     let log2_max_poc_lsb_m4 = r.ue()? as usize;
@@ -575,11 +606,12 @@ fn parse_hevc_sps_vui(rbsp: &[u8]) -> Option<ColorInfo> {
         }
     }
     r.skip(2)?; // sps_temporal_mvp_enabled_flag + strong_intra_smoothing_enabled_flag
-    if !r.flag()? {
-        // vui_parameters_present_flag
-        return None;
-    }
-    parse_vui_color_block(&mut r)
+    let color = if r.flag().unwrap_or(false) {
+        parse_vui_color_block(&mut r)
+    } else {
+        None
+    };
+    Some((width, height, color))
 }
 
 fn parse_vui_color_block(r: &mut BitReader<'_>) -> Option<ColorInfo> {
